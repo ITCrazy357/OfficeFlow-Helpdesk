@@ -5,5 +5,5 @@
   "description": "Legacy callable/callback and modern named exports backed by glob 14",
   "main": "index.cjs",
   "license": "MIT",
-  "peerDependencies": { "glob-modern": "14.0.2" }
+  "peerDependencies": { "glob-modern": "14.0.9" }
 }

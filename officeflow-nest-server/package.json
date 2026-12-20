@@ -69,8 +69,8 @@
   "devDependencies": {
     "deepmerge": "file:./vendor/deepmerge-safe",
     "glob": "file:./vendor/glob-compat",
-    "glob-modern": "npm:glob@14.0.2",
-    "minimatch-modern": "npm:minimatch@11.0.1",
+    "glob-modern": "npm:glob@14.0.9",
+    "minimatch-modern": "npm:minimatch@11.0.19",
     "minimatch": "file:./vendor/minimatch-compat",
     "@eslint/eslintrc": "^3.2.0",
     "@eslint/js": "^9.18.0",
@@ -118,7 +118,8 @@
     },
     "mariadb": "$mariadb",
     "@prisma/config": {
-      "deepmerge-ts": "8.0.2"
+      "deepmerge-ts": "8.0.2",
+      "effect": "3.22.6"
     },
     "prisma": {
       "mysql2": "3.24.4"

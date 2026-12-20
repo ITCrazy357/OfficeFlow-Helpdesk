@@ -5,5 +5,5 @@
   "description": "Callable legacy export backed by patched minimatch 11",
   "main": "index.cjs",
   "license": "MIT",
-  "peerDependencies": { "minimatch-modern": "11.0.1" }
+  "peerDependencies": { "minimatch-modern": "11.0.19" }
 }

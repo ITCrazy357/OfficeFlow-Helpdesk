@@ -32,7 +32,7 @@ test("lockfile contains only root compatibility links and no legacy engines", ()
 test("legacy callers use the callable export of the patched engine", () => {
   assert.equal(typeof match, "function");
   assert.equal(match, project("minimatch-modern").minimatch);
-  assert.equal(project("minimatch-modern/package.json").version, "11.0.1");
+  assert.equal(project("minimatch-modern/package.json").version, "11.0.19");
   for (const [file, pattern, options, expected] of [
     ["src/main.ts", "**/*.ts", {}, true],
     ["src/main.js", "**/*.ts", {}, false],

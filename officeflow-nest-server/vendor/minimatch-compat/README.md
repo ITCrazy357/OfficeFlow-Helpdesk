@@ -2,7 +2,7 @@
 
 This private adapter retains the callable CommonJS export used by ESLint and
 legacy coverage tools. All matching, preprocessing, constructors and helper functions come
-from the unmodified upstream minimatch 11.0.1 engine through `minimatch-modern`.
+from the unmodified upstream minimatch 11.0.19 engine through `minimatch-modern`.
 It contains no minimatch 3 implementation and does not suppress npm audit.
 
 The root package pins the npm alias `minimatch-modern`. All minimatch requests
