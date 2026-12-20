@@ -14,6 +14,7 @@ describe('AssetsService operations', () => {
     assignedToId: null,
   };
   const tx = {
+    user: { findUnique: jest.fn() },
     asset: {
       create: jest.fn(),
       update: jest.fn(),
@@ -50,7 +51,7 @@ describe('AssetsService operations', () => {
       (work: (client: typeof tx) => Promise<unknown>) => work(tx),
     );
     prisma.asset.findUnique.mockResolvedValue(asset);
-    prisma.user.findUnique.mockResolvedValue({ name: 'Admin' });
+    tx.user.findUnique.mockResolvedValue({ name: 'Admin' });
     tx.asset.findUnique.mockResolvedValue(asset);
     tx.asset.updateMany.mockResolvedValue({ count: 1 });
     tx.assetAssignment.findFirst.mockResolvedValue({ id: 10 });
@@ -97,7 +98,7 @@ describe('AssetsService operations', () => {
     ).rejects.toThrow('permission');
   });
   it('returns an assigned asset, closes history and enqueues the event atomically', async () => {
-    prisma.asset.findUnique.mockResolvedValue({
+    tx.asset.findUnique.mockResolvedValueOnce({
       ...asset,
       status: AssetStatus.ASSIGNED,
       assignedToId: 2,
@@ -121,7 +122,7 @@ describe('AssetsService operations', () => {
     );
   });
   it('rejects a return with no open assignment history', async () => {
-    prisma.asset.findUnique.mockResolvedValue({
+    tx.asset.findUnique.mockResolvedValueOnce({
       ...asset,
       status: AssetStatus.ASSIGNED,
       assignedToId: 2,
@@ -133,7 +134,7 @@ describe('AssetsService operations', () => {
     expect(tx.asset.updateMany).not.toHaveBeenCalled();
   });
   it('propagates a failed conditional return without audit or event', async () => {
-    prisma.asset.findUnique.mockResolvedValue({
+    tx.asset.findUnique.mockResolvedValueOnce({
       ...asset,
       status: AssetStatus.ASSIGNED,
       assignedToId: 2,
@@ -146,7 +147,7 @@ describe('AssetsService operations', () => {
     expect(outbox.enqueue).not.toHaveBeenCalled();
   });
   it('rejects status changes for an assigned asset', async () => {
-    prisma.asset.findUnique.mockResolvedValue({
+    tx.asset.findUnique.mockResolvedValueOnce({
       ...asset,
       status: AssetStatus.ASSIGNED,
       assignedToId: 2,
@@ -157,7 +158,7 @@ describe('AssetsService operations', () => {
     expect(tx.asset.updateMany).not.toHaveBeenCalled();
   });
   it('changes an available asset status and records an audit', async () => {
-    tx.asset.findUnique.mockResolvedValue({
+    tx.asset.findUnique.mockResolvedValueOnce(asset).mockResolvedValueOnce({
       ...asset,
       status: AssetStatus.MAINTENANCE,
     });

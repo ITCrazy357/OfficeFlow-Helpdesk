@@ -9,7 +9,7 @@ import {
   type OutboxDispatchedEvent,
   type OutboxEventPayloadByType,
 } from '../../contracts/events/outbox-events';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 import { NotificationsService } from '../notifications/notifications.service';
 import { warrantyWindow, warrantyCalendarDate } from './asset-care.util';
 import { getSafeErrorDetails } from '../../common/diagnostics/request-diagnostics';
@@ -71,44 +71,48 @@ export class AssetWarrantyReminderService {
             ),
         );
         for (const key of pending) {
-          await runSerializableTransaction(this.prisma, async (tx) => {
-            const asset = await tx.asset.findFirst({
-              where: { id: key.assetId, ...eligible },
-              select: {
-                id: true,
-                assetTag: true,
-                name: true,
-                warrantyUntil: true,
-              },
-            });
-            if (
-              !asset ||
-              warrantyCalendarDate(asset.warrantyUntil!) !==
-                key.warrantyDate.toISOString().slice(0, 10)
-            )
-              return;
-            const alreadySent = await tx.assetWarrantyReminder.findUnique({
-              where: { assetId_warrantyDate: key },
-            });
-            if (alreadySent) return;
-            const recipients = await tx.user.findMany({
-              where: recipientsWhere,
-              select: { id: true },
-            });
-            if (!recipients.length) return;
-            await tx.assetWarrantyReminder.create({ data: key });
-            await this.outbox.enqueue(tx, {
-              type: OUTBOX_EVENT_TYPES.ASSET_WARRANTY_EXPIRING,
-              payload: {
-                assetId: asset.id,
-                assetTag: asset.assetTag,
-                assetName: asset.name,
-                warrantyDate: key.warrantyDate.toISOString().slice(0, 10),
-                recipientIds: recipients.map((user) => user.id),
-              },
-              deduplicationKey: `asset-warranty:${asset.id}:${key.warrantyDate.toISOString().slice(0, 10)}`,
-            });
-          });
+          await runConsistentTransaction(
+            this.prisma,
+            [`asset:${key.assetId}`],
+            async (tx) => {
+              const asset = await tx.asset.findFirst({
+                where: { id: key.assetId, ...eligible },
+                select: {
+                  id: true,
+                  assetTag: true,
+                  name: true,
+                  warrantyUntil: true,
+                },
+              });
+              if (
+                !asset ||
+                warrantyCalendarDate(asset.warrantyUntil!) !==
+                  key.warrantyDate.toISOString().slice(0, 10)
+              )
+                return;
+              const alreadySent = await tx.assetWarrantyReminder.findUnique({
+                where: { assetId_warrantyDate: key },
+              });
+              if (alreadySent) return;
+              const recipients = await tx.user.findMany({
+                where: recipientsWhere,
+                select: { id: true },
+              });
+              if (!recipients.length) return;
+              await tx.assetWarrantyReminder.create({ data: key });
+              await this.outbox.enqueue(tx, {
+                type: OUTBOX_EVENT_TYPES.ASSET_WARRANTY_EXPIRING,
+                payload: {
+                  assetId: asset.id,
+                  assetTag: asset.assetTag,
+                  assetName: asset.name,
+                  warrantyDate: key.warrantyDate.toISOString().slice(0, 10),
+                  recipientIds: recipients.map((user) => user.id),
+                },
+                deduplicationKey: `asset-warranty:${asset.id}:${key.warrantyDate.toISOString().slice(0, 10)}`,
+              });
+            },
+          );
         }
         cursor = assets[assets.length - 1].id;
         if (assets.length < 100) break;

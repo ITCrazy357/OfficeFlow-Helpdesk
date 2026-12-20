@@ -17,7 +17,7 @@ Nhắc bảo hành trước **30 ngày**, thông báo **trong ứng dụng** cho
 - Hạn bảo hành cũ là timestamp, nên lấy ngày Việt Nam cho cả truy vấn, hiển thị, chỉnh sửa và dấu nhắc; không cắt thẳng ngày UTC. Ngày dự kiến/thực hiện là SQL DATE và dùng khóa ngày riêng. Điều này tránh lệch một ngày đối với dữ liệu cũ có giờ UTC gần nửa đêm.
 - Tài sản mới nhập có hạn còn dưới 30 ngày được xét ở lần kiểm tra tiếp theo. Nhắc **một lần cho mỗi cặp tài sản/ngày hết bảo hành**, không nhắc lặp hàng ngày. Đổi ngày bảo hành sẽ được xét theo ngày mới; quay lại ngày từng nhắc không gửi thêm lần nữa.
 - Bảng đánh dấu riêng giữ việc chống gửi trùng sau khi outbox được dọn. Worker đọc theo lô 100, tra dấu đã gửi theo lô; tiếp tục qua các lô đã nhắc để tài sản phía sau không bị bỏ đói.
-- Dấu đã gửi và outbox event được tạo trong transaction Serializable. Nếu ghi outbox thất bại, dấu cũng rollback. Nhiều instance cùng chạy vẫn chỉ có một dấu/event cho một mốc. Outbox xử lý retry theo cơ chế sẵn có; notification dùng sourceEventId để chống trùng khi giao lại.
+- Dấu đã gửi và outbox event được tạo trong cùng transaction. MySQL dùng `Serializable`. TiDB dùng `RepeatableRead` và kiểm tra phiên bản theo tài sản. Nếu ghi outbox thất bại, dấu cũng rollback. Nhiều instance cùng chạy vẫn chỉ có một dấu/event cho một mốc. Notification dùng sourceEventId để chống trùng khi giao lại.
 - Trước khi phát thông báo, listener kiểm tra lại hạn/trạng thái tài sản và quyền/trạng thái người nhận. Không gửi thông báo cũ nếu ngày bảo hành đã được sửa. Nếu lúc tạo nhắc không có người nhận hợp lệ thì không ghi dấu; lần sau vẫn được xét.
 - Lịch bảo trì đến hạn thể hiện trên tổng quan; việc lên lịch không tự tạo ticket hoặc tự đánh dấu thiết bị đang bảo trì.
 

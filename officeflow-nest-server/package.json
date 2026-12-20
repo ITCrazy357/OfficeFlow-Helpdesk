@@ -26,6 +26,7 @@
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
     "test:redis": "node scripts/redis-smoke-test.js",
     "test:integration": "node scripts/test-integration.cjs",
+    "test:tidb": "npm run build:ci && node scripts/test-tidb.cjs",
     "test:integration:safety": "node --test scripts/integration-safety.test.cjs",
     "test:prototype-safety": "node --test ../scripts/prototype-safety.test.cjs ../scripts/legacy-matcher.test.cjs",
     "test:metrics:http": "npm run build:ci && node --test test/metrics.http.test.cjs",

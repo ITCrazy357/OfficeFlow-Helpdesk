@@ -1,3 +1,4 @@
+import { assertTicketAssignee } from '../users/user-lifecycle.policy';
 import {
   BadRequestException,
   ConflictException,
@@ -15,7 +16,10 @@ import {
 } from '@prisma/client';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import {
+  guardRelatedUser,
+  runConsistentTransaction,
+} from '../../common/database/consistent-transaction.util';
 import {
   DASHBOARD_CACHE_INVALIDATE_EVENT,
   DashboardCacheInvalidatedEvent,
@@ -48,13 +52,17 @@ export class TicketFeedbackService {
   ) {}
 
   async get(ticketId: number, actor: CurrentUserPayload) {
-    return runSerializableTransaction(this.prisma, async (transaction) => {
-      await this.access.canAccessTicket(ticketId, actor, transaction);
-      return transaction.ticketFeedback.findUnique({
-        where: { ticketId },
-        select: feedbackSelect,
-      });
-    });
+    return runConsistentTransaction(
+      this.prisma,
+      'read',
+      async (transaction) => {
+        await this.access.canAccessTicket(ticketId, actor, transaction);
+        return transaction.ticketFeedback.findUnique({
+          where: { ticketId },
+          select: feedbackSelect,
+        });
+      },
+    );
   }
 
   private async respond(
@@ -64,113 +72,121 @@ export class TicketFeedbackService {
     reason?: string,
   ) {
     const status = reason ? TicketStatus.IN_PROGRESS : TicketStatus.CLOSED;
-    const result = await runSerializableTransaction(this.prisma, async (tx) => {
-      const ticket = await tx.ticket.findUnique({
-        where: { id: ticketId },
-        select: {
-          id: true,
-          title: true,
-          status: true,
-          createdById: true,
-          assignedToId: true,
-          resolutionVersion: true,
-        },
-      });
-      if (!ticket) throw new NotFoundException('Ticket not found');
-      if (ticket.createdById !== actor.userId)
-        throw new ForbiddenException(
-          'Only the requester can confirm the ticket result',
-        );
-      if (
-        ticket.status !== TicketStatus.RESOLVED ||
-        ticket.resolutionVersion !== dto.resolutionVersion
-      )
-        throw new ConflictException(
-          'Ticket result changed. Reload before responding',
-        );
-
-      const changed = await tx.ticket.updateMany({
-        where: {
-          id: ticketId,
-          status: TicketStatus.RESOLVED,
-          resolutionVersion: dto.resolutionVersion,
-        },
-        data: {
-          status,
-          confirmedAt: reason ? null : new Date(),
-          ...(reason ? { resolveAt: null } : {}),
-        },
-      });
-      if (changed.count !== 1)
-        throw new ConflictException(
-          'Ticket result changed. Reload before responding',
-        );
-      await createTicketHistory(tx, {
-        ticketId,
-        userId: actor.userId,
-        action: TicketHistoryAction.STATUS_CHANGED,
-        oldValue: TicketStatus.RESOLVED,
-        newValue: status,
-      });
-      if (reason) {
-        await tx.ticketComment.create({
-          data: {
-            ticketId,
-            authorId: actor.userId,
-            content: `Yêu cầu xử lý tiếp: ${reason}`,
+    const result = await runConsistentTransaction(
+      this.prisma,
+      [`ticket:${ticketId}`],
+      async (tx) => {
+        const ticket = await tx.ticket.findUnique({
+          where: { id: ticketId },
+          select: {
+            id: true,
+            title: true,
+            status: true,
+            createdById: true,
+            assignedToId: true,
+            resolutionVersion: true,
           },
         });
+        if (!ticket) throw new NotFoundException('Ticket not found');
+        if (ticket.createdById !== actor.userId)
+          throw new ForbiddenException(
+            'Only the requester can confirm the ticket result',
+          );
+        if (
+          ticket.status !== TicketStatus.RESOLVED ||
+          ticket.resolutionVersion !== dto.resolutionVersion
+        )
+          throw new ConflictException(
+            'Ticket result changed. Reload before responding',
+          );
+
+        if (reason && ticket.assignedToId !== null) {
+          await guardRelatedUser(this.prisma, tx, ticket.assignedToId);
+          await assertTicketAssignee(tx, ticket.assignedToId);
+        }
+        const changed = await tx.ticket.updateMany({
+          where: {
+            id: ticketId,
+            status: TicketStatus.RESOLVED,
+            resolutionVersion: dto.resolutionVersion,
+          },
+          data: {
+            status,
+            confirmedAt: reason ? null : new Date(),
+            ...(reason ? { resolveAt: null } : {}),
+          },
+        });
+        if (changed.count !== 1)
+          throw new ConflictException(
+            'Ticket result changed. Reload before responding',
+          );
         await createTicketHistory(tx, {
           ticketId,
           userId: actor.userId,
-          action: TicketHistoryAction.COMMENTED,
-          newValue: reason,
+          action: TicketHistoryAction.STATUS_CHANGED,
+          oldValue: TicketStatus.RESOLVED,
+          newValue: status,
         });
-      }
-      await this.audit.create(
-        {
-          actorId: actor.userId,
-          entity: AuditLogEntity.TICKET,
-          entityId: ticketId,
-          action: AuditLogAction.STATUS_CHANGED,
-          description: reason
-            ? 'Requester asked for further support.'
-            : 'Requester confirmed the ticket result.',
-          oldValues: { status: ticket.status },
-          newValues: {
-            status,
-            resolutionVersion: ticket.resolutionVersion,
-            ...(reason ? { reason } : {}),
+        if (reason) {
+          await tx.ticketComment.create({
+            data: {
+              ticketId,
+              authorId: actor.userId,
+              content: `Yêu cầu xử lý tiếp: ${reason}`,
+            },
+          });
+          await createTicketHistory(tx, {
+            ticketId,
+            userId: actor.userId,
+            action: TicketHistoryAction.COMMENTED,
+            newValue: reason,
+          });
+        }
+        await this.audit.create(
+          {
+            actorId: actor.userId,
+            entity: AuditLogEntity.TICKET,
+            entityId: ticketId,
+            action: AuditLogAction.STATUS_CHANGED,
+            description: reason
+              ? 'Requester asked for further support.'
+              : 'Requester confirmed the ticket result.',
+            oldValues: { status: ticket.status },
+            newValues: {
+              status,
+              resolutionVersion: ticket.resolutionVersion,
+              ...(reason ? { reason } : {}),
+            },
+            ipAddress: actor.ipAddress,
+            userAgent: actor.userAgent,
           },
-          ipAddress: actor.ipAddress,
-          userAgent: actor.userAgent,
-        },
-        tx,
-      );
-      const requester = await tx.user.findUnique({
-        where: { id: actor.userId },
-        select: { name: true },
-      });
-      await this.outbox.enqueue(tx, {
-        type: OUTBOX_EVENT_TYPES.TICKET_STATUS_CHANGED,
-        payload: {
-          ticketId,
-          ticketTitle: ticket.title,
-          changedById: actor.userId,
-          changedByName: requester?.name ?? 'Người gửi',
-          oldStatus: ticket.status,
-          newStatus: status,
-          recipientIds: [
-            ...new Set(
-              [ticket.createdById, ticket.assignedToId].filter(
-                (id): id is number => id !== null,
+          tx,
+        );
+        const requester = await tx.user.findUnique({
+          where: { id: actor.userId },
+          select: { name: true },
+        });
+        await this.outbox.enqueue(tx, {
+          type: OUTBOX_EVENT_TYPES.TICKET_STATUS_CHANGED,
+          payload: {
+            ticketId,
+            ticketTitle: ticket.title,
+            changedById: actor.userId,
+            changedByName: requester?.name ?? 'Người gửi',
+            oldStatus: ticket.status,
+            newStatus: status,
+            recipientIds: [
+              ...new Set(
+                [ticket.createdById, ticket.assignedToId].filter(
+                  (id): id is number => id !== null,
+                ),
               ),
-            ),
-          ],
-        },
-      });
-      return { id: ticketId, status };
-    });
+            ],
+          },
+        });
+        return { id: ticketId, status };
+      },
+    );
     await this.events.emitAsync(
       DASHBOARD_CACHE_INVALIDATE_EVENT,
       new DashboardCacheInvalidatedEvent('TICKET_STATUS_CHANGED', ticketId),
@@ -207,58 +223,62 @@ export class TicketFeedbackService {
         'Ratings of 1 or 2 require a reason of at least 5 characters',
       );
     try {
-      return await runSerializableTransaction(this.prisma, async (tx) => {
-        const ticket = await tx.ticket.findUnique({
-          where: { id: ticketId },
-          select: {
-            status: true,
-            createdById: true,
-            assignedToId: true,
-            resolutionVersion: true,
-          },
-        });
-        if (!ticket) throw new NotFoundException('Ticket not found');
-        if (ticket.createdById !== actor.userId)
-          throw new ForbiddenException(
-            'Only the requester can rate the ticket',
+      return await runConsistentTransaction(
+        this.prisma,
+        [`ticket:${ticketId}`],
+        async (tx) => {
+          const ticket = await tx.ticket.findUnique({
+            where: { id: ticketId },
+            select: {
+              status: true,
+              createdById: true,
+              assignedToId: true,
+              resolutionVersion: true,
+            },
+          });
+          if (!ticket) throw new NotFoundException('Ticket not found');
+          if (ticket.createdById !== actor.userId)
+            throw new ForbiddenException(
+              'Only the requester can rate the ticket',
+            );
+          if (ticket.status !== TicketStatus.CLOSED)
+            throw new ConflictException(
+              'Confirm the ticket result before rating',
+            );
+          if (
+            await tx.ticketFeedback.findUnique({
+              where: { ticketId },
+              select: { ticketId: true },
+            })
+          )
+            throw new ConflictException('This ticket has already been rated');
+          const feedback = await tx.ticketFeedback.create({
+            data: {
+              ticketId,
+              authorId: actor.userId,
+              assignedToId: ticket.assignedToId,
+              score: dto.score,
+              comment,
+              resolutionVersion: ticket.resolutionVersion,
+            },
+            select: feedbackSelect,
+          });
+          await this.audit.create(
+            {
+              actorId: actor.userId,
+              entity: AuditLogEntity.TICKET,
+              entityId: ticketId,
+              action: AuditLogAction.UPDATE,
+              description: 'Requester rated support.',
+              newValues: { score: dto.score, comment },
+              ipAddress: actor.ipAddress,
+              userAgent: actor.userAgent,
+            },
+            tx,
           );
-        if (ticket.status !== TicketStatus.CLOSED)
-          throw new ConflictException(
-            'Confirm the ticket result before rating',
-          );
-        if (
-          await tx.ticketFeedback.findUnique({
-            where: { ticketId },
-            select: { ticketId: true },
-          })
-        )
-          throw new ConflictException('This ticket has already been rated');
-        const feedback = await tx.ticketFeedback.create({
-          data: {
-            ticketId,
-            authorId: actor.userId,
-            assignedToId: ticket.assignedToId,
-            score: dto.score,
-            comment,
-            resolutionVersion: ticket.resolutionVersion,
-          },
-          select: feedbackSelect,
-        });
-        await this.audit.create(
-          {
-            actorId: actor.userId,
-            entity: AuditLogEntity.TICKET,
-            entityId: ticketId,
-            action: AuditLogAction.UPDATE,
-            description: 'Requester rated support.',
-            newValues: { score: dto.score, comment },
-            ipAddress: actor.ipAddress,
-            userAgent: actor.userAgent,
-          },
-          tx,
-        );
-        return feedback;
-      });
+          return feedback;
+        },
+      );
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&

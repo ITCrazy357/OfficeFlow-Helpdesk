@@ -15,7 +15,7 @@ import { CloudinaryService } from '../../platform/cloudinary/cloudinary.service'
 import { OutboxService } from '../../platform/outbox/outbox.service';
 import { OUTBOX_EVENT_TYPES } from '../../contracts/events/outbox-events';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 import { TicketAccessPolicyService } from './ticket-access-policy.service';
 import { normalizeAttachmentFileName } from './ticket-attachment.util';
 import {
@@ -64,8 +64,9 @@ export class TicketAttachmentService {
     );
 
     try {
-      return await runSerializableTransaction(
+      return await runConsistentTransaction(
         this.prisma,
+        [`ticket:${ticketId}`],
         async (transaction) => {
           await this.access.canAccessTicket(ticketId, currentUser, transaction);
           const attachment = await transaction.ticketAttachment.create({
@@ -157,29 +158,33 @@ export class TicketAttachmentService {
   }
 
   async getAttachments(ticketId: number, currentUser: CurrentUserPayload) {
-    return runSerializableTransaction(this.prisma, async (transaction) => {
-      await this.access.canAccessTicket(ticketId, currentUser, transaction);
-      return transaction.ticketAttachment.findMany({
-        where: { ticketId },
-        select: {
-          id: true,
-          fileName: true,
-          fileUrl: true,
-          fileType: true,
-          fileSize: true,
-          createdAt: true,
-          uploadedBy: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              role: true,
+    return runConsistentTransaction(
+      this.prisma,
+      'read',
+      async (transaction) => {
+        await this.access.canAccessTicket(ticketId, currentUser, transaction);
+        return transaction.ticketAttachment.findMany({
+          where: { ticketId },
+          select: {
+            id: true,
+            fileName: true,
+            fileUrl: true,
+            fileType: true,
+            fileSize: true,
+            createdAt: true,
+            uploadedBy: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+              },
             },
           },
-        },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      });
-    });
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        });
+      },
+    );
   }
 
   private async getAttachmentDeliveryMetadata(
@@ -187,31 +192,35 @@ export class TicketAttachmentService {
     attachmentId: number,
     currentUser: CurrentUserPayload,
   ): Promise<AttachmentDeliveryMetadata> {
-    return runSerializableTransaction(this.prisma, async (transaction) => {
-      await this.access.canAccessTicket(ticketId, currentUser, transaction);
+    return runConsistentTransaction(
+      this.prisma,
+      'read',
+      async (transaction) => {
+        await this.access.canAccessTicket(ticketId, currentUser, transaction);
 
-      const attachment = await transaction.ticketAttachment.findUnique({
-        where: {
-          id: attachmentId,
-          ticketId,
-        },
-        select: {
-          fileName: true,
-          fileUrl: true,
-          fileType: true,
-          publicId: true,
-          resourceType: true,
-          deliveryType: true,
-          format: true,
-        },
-      });
+        const attachment = await transaction.ticketAttachment.findUnique({
+          where: {
+            id: attachmentId,
+            ticketId,
+          },
+          select: {
+            fileName: true,
+            fileUrl: true,
+            fileType: true,
+            publicId: true,
+            resourceType: true,
+            deliveryType: true,
+            format: true,
+          },
+        });
 
-      if (!attachment) {
-        throw new NotFoundException('Attachment not found');
-      }
+        if (!attachment) {
+          throw new NotFoundException('Attachment not found');
+        }
 
-      return attachment;
-    });
+        return attachment;
+      },
+    );
   }
 
   private createAttachmentAccessUrl(
@@ -285,76 +294,80 @@ export class TicketAttachmentService {
     attachmentId: number,
     currentUser: CurrentUserPayload,
   ) {
-    return runSerializableTransaction(this.prisma, async (transaction) => {
-      await this.access.canAccessTicket(ticketId, currentUser, transaction);
+    return runConsistentTransaction(
+      this.prisma,
+      [`ticket:${ticketId}`],
+      async (transaction) => {
+        await this.access.canAccessTicket(ticketId, currentUser, transaction);
 
-      const attachment = await transaction.ticketAttachment.findUnique({
-        where: {
-          id: attachmentId,
-          ticketId,
-        },
-        select: {
-          fileName: true,
-          fileUrl: true,
-          publicId: true,
-          resourceType: true,
-          deliveryType: true,
-          uploadedById: true,
-        },
-      });
-
-      if (!attachment) {
-        throw new NotFoundException('Attachment not found');
-      }
-
-      if (currentUser.role === UserRole.MANAGER) {
-        throw new ForbiddenException('Forbidden');
-      }
-
-      if (
-        currentUser.role === UserRole.EMPLOYEE &&
-        attachment.uploadedById !== currentUser.userId
-      ) {
-        throw new ForbiddenException('Forbidden');
-      }
-
-      const deleted = await transaction.ticketAttachment.deleteMany({
-        where: {
-          id: attachmentId,
-          ticketId,
-        },
-      });
-
-      if (deleted.count !== 1) {
-        throw new NotFoundException('Attachment not found');
-      }
-
-      await transaction.ticketHistory.create({
-        data: {
-          ticketId,
-          userId: currentUser.userId,
-          action: TicketHistoryAction.ATTACHMENT_DELETED,
-          newValue: attachment.fileName,
-        },
-      });
-
-      if (attachment.publicId) {
-        await this.outboxService.enqueue(transaction, {
-          type: OUTBOX_EVENT_TYPES.CLOUDINARY_ASSET_DELETE,
-          payload: {
-            publicId: attachment.publicId,
-            resourceType: resolveCloudinaryResourceType(
-              attachment.resourceType,
-              attachment.fileUrl,
-            ),
-            deliveryType: resolveCloudinaryDeliveryType(
-              attachment.deliveryType,
-            ),
+        const attachment = await transaction.ticketAttachment.findUnique({
+          where: {
+            id: attachmentId,
+            ticketId,
           },
-          deduplicationKey: `cloudinary-delete:ticket:${ticketId}:attachment:${attachmentId}`,
+          select: {
+            fileName: true,
+            fileUrl: true,
+            publicId: true,
+            resourceType: true,
+            deliveryType: true,
+            uploadedById: true,
+          },
         });
-      }
-      return { id: attachmentId };
-    });
+
+        if (!attachment) {
+          throw new NotFoundException('Attachment not found');
+        }
+
+        if (currentUser.role === UserRole.MANAGER) {
+          throw new ForbiddenException('Forbidden');
+        }
+
+        if (
+          currentUser.role === UserRole.EMPLOYEE &&
+          attachment.uploadedById !== currentUser.userId
+        ) {
+          throw new ForbiddenException('Forbidden');
+        }
+
+        const deleted = await transaction.ticketAttachment.deleteMany({
+          where: {
+            id: attachmentId,
+            ticketId,
+          },
+        });
+
+        if (deleted.count !== 1) {
+          throw new NotFoundException('Attachment not found');
+        }
+
+        await transaction.ticketHistory.create({
+          data: {
+            ticketId,
+            userId: currentUser.userId,
+            action: TicketHistoryAction.ATTACHMENT_DELETED,
+            newValue: attachment.fileName,
+          },
+        });
+
+        if (attachment.publicId) {
+          await this.outboxService.enqueue(transaction, {
+            type: OUTBOX_EVENT_TYPES.CLOUDINARY_ASSET_DELETE,
+            payload: {
+              publicId: attachment.publicId,
+              resourceType: resolveCloudinaryResourceType(
+                attachment.resourceType,
+                attachment.fileUrl,
+              ),
+              deliveryType: resolveCloudinaryDeliveryType(
+                attachment.deliveryType,
+              ),
+            },
+            deduplicationKey: `cloudinary-delete:ticket:${ticketId}:attachment:${attachmentId}`,
+          });
+        }
+        return { id: attachmentId };
+      },
+    );
   }
 }

@@ -1,3 +1,4 @@
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 import {
   BadRequestException,
   ForbiddenException,
@@ -41,7 +42,11 @@ export class KnowledgeService {
       .replace(/^-+|-+$/g, '');
   }
 
-  private async generateUniqueSlug(title: string, ignoreId?: number) {
+  private async generateUniqueSlug(
+    tx: Prisma.TransactionClient,
+    title: string,
+    ignoreId?: number,
+  ) {
     const baseSlug = this.createSlug(title);
 
     if (!baseSlug) {
@@ -52,7 +57,7 @@ export class KnowledgeService {
     let suffix = 2;
 
     while (true) {
-      const existedArticle = await this.prisma.knowledgeArticle.findUnique({
+      const existedArticle = await tx.knowledgeArticle.findUnique({
         where: { slug },
         select: { id: true },
       });
@@ -95,61 +100,68 @@ export class KnowledgeService {
     createDto: CreateKnowledgeArticleDto,
     currentUser: CurrentUserPayload,
   ) {
-    const slug = await this.generateUniqueSlug(createDto.title);
+    return runConsistentTransaction(
+      this.prisma,
+      ['article-slugs'],
+      async (transaction) => {
+        const slug = await this.generateUniqueSlug(
+          transaction,
+          createDto.title,
+        );
 
-    return this.prisma.$transaction(async (transaction) => {
-      const article = await transaction.knowledgeArticle.create({
-        data: {
-          title: createDto.title,
-          slug,
-          summary: createDto.summary,
-          content: createDto.content,
-          tags: createDto.tags,
-          isPublished: createDto.isPublished ?? false,
-          createdById: currentUser.userId,
-        },
-        select: {
-          id: true,
-          title: true,
-          slug: true,
-          summary: true,
-          content: true,
-          tags: true,
-          isPublished: true,
-          viewCount: true,
-          createdAt: true,
-          updatedAt: true,
-          createdBy: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              role: true,
+        const article = await transaction.knowledgeArticle.create({
+          data: {
+            title: createDto.title,
+            slug,
+            summary: createDto.summary,
+            content: createDto.content,
+            tags: createDto.tags,
+            isPublished: createDto.isPublished ?? false,
+            createdById: currentUser.userId,
+          },
+          select: {
+            id: true,
+            title: true,
+            slug: true,
+            summary: true,
+            content: true,
+            tags: true,
+            isPublished: true,
+            viewCount: true,
+            createdAt: true,
+            updatedAt: true,
+            createdBy: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+              },
             },
           },
-        },
-      });
+        });
 
-      await this.auditLogsService.create(
-        {
-          actorId: currentUser.userId,
-          entity: AuditLogEntity.KNOWLEDGE_ARTICLE,
-          entityId: article.id,
-          action: AuditLogAction.CREATE,
-          description: `Created knowledge article ${article.title}.`,
-          newValues: {
-            title: article.title,
-            slug: article.slug,
-            isPublished: article.isPublished,
+        await this.auditLogsService.create(
+          {
+            actorId: currentUser.userId,
+            entity: AuditLogEntity.KNOWLEDGE_ARTICLE,
+            entityId: article.id,
+            action: AuditLogAction.CREATE,
+            description: `Created knowledge article ${article.title}.`,
+            newValues: {
+              title: article.title,
+              slug: article.slug,
+              isPublished: article.isPublished,
+            },
+            ipAddress: currentUser.ipAddress,
+            userAgent: currentUser.userAgent,
           },
-          ipAddress: currentUser.ipAddress,
-          userAgent: currentUser.userAgent,
-        },
-        transaction,
-      );
+          transaction,
+        );
 
-      return article;
-    });
+        return article;
+      },
+    );
   }
 
   async findAll(currentUser: CurrentUserPayload, query: GetKnowledgeQueryDto) {
@@ -307,257 +319,269 @@ export class KnowledgeService {
     updateDto: UpdateKnowledgeArticleDto,
     currentUser: CurrentUserPayload,
   ) {
-    const article = await this.prisma.knowledgeArticle.findUnique({
-      where: {
-        id,
-      },
-      select: {
-        id: true,
-        title: true,
-        slug: true,
-        summary: true,
-        tags: true,
-        isPublished: true,
-        createdById: true,
-      },
-    });
+    return runConsistentTransaction(
+      this.prisma,
+      ['article-slugs', `article:${id}`],
+      async (transaction) => {
+        const article = await transaction.knowledgeArticle.findUnique({
+          where: {
+            id,
+          },
+          select: {
+            id: true,
+            title: true,
+            slug: true,
+            summary: true,
+            tags: true,
+            isPublished: true,
+            createdById: true,
+          },
+        });
 
-    if (!article) {
-      throw new NotFoundException('Article not found');
-    }
+        if (!article) {
+          throw new NotFoundException('Article not found');
+        }
 
-    const canUpdate =
-      currentUser.role === UserRole.ADMIN ||
-      (currentUser.role === UserRole.IT_STAFF &&
-        article.createdById === currentUser.userId);
+        const canUpdate =
+          currentUser.role === UserRole.ADMIN ||
+          (currentUser.role === UserRole.IT_STAFF &&
+            article.createdById === currentUser.userId);
 
-    if (!canUpdate) {
-      throw new ForbiddenException('Forbidden');
-    }
+        if (!canUpdate) {
+          throw new ForbiddenException('Forbidden');
+        }
 
-    if (Object.keys(updateDto).length === 0) {
-      throw new BadRequestException('At least one field is required');
-    }
+        if (Object.keys(updateDto).length === 0) {
+          throw new BadRequestException('At least one field is required');
+        }
 
-    const data: Prisma.KnowledgeArticleUpdateInput = {
-      ...updateDto,
-    };
+        const data: Prisma.KnowledgeArticleUpdateInput = {
+          ...updateDto,
+        };
 
-    if (updateDto.title !== undefined) {
-      const title = updateDto.title.trim();
+        if (updateDto.title !== undefined) {
+          const title = updateDto.title.trim();
 
-      data.title = title;
-      data.slug = await this.generateUniqueSlug(title, id);
-    }
+          data.title = title;
+          data.slug = await this.generateUniqueSlug(transaction, title, id);
+        }
 
-    return this.prisma.$transaction(async (transaction) => {
-      const updatedArticle = await transaction.knowledgeArticle.update({
-        where: {
-          id,
-        },
-        data,
-        select: {
-          id: true,
-          title: true,
-          slug: true,
-          summary: true,
-          content: true,
-          tags: true,
-          isPublished: true,
-          viewCount: true,
-          createdAt: true,
-          updatedAt: true,
-          createdBy: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              role: true,
+        const updatedArticle = await transaction.knowledgeArticle.update({
+          where: {
+            id,
+          },
+          data,
+          select: {
+            id: true,
+            title: true,
+            slug: true,
+            summary: true,
+            content: true,
+            tags: true,
+            isPublished: true,
+            viewCount: true,
+            createdAt: true,
+            updatedAt: true,
+            createdBy: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+              },
             },
           },
-        },
-      });
+        });
 
-      let action: AuditLogAction = AuditLogAction.UPDATE;
+        let action: AuditLogAction = AuditLogAction.UPDATE;
 
-      if (
-        updateDto.isPublished !== undefined &&
-        updateDto.isPublished !== article.isPublished
-      ) {
-        action = updateDto.isPublished
-          ? AuditLogAction.PUBLISHED
-          : AuditLogAction.UNPUBLISHED;
-      }
+        if (
+          updateDto.isPublished !== undefined &&
+          updateDto.isPublished !== article.isPublished
+        ) {
+          action = updateDto.isPublished
+            ? AuditLogAction.PUBLISHED
+            : AuditLogAction.UNPUBLISHED;
+        }
 
-      await this.auditLogsService.create(
-        {
-          actorId: currentUser.userId,
-          entity: AuditLogEntity.KNOWLEDGE_ARTICLE,
-          entityId: article.id,
-          action,
-          description: `Updated knowledge article ${updatedArticle.title}.`,
-          oldValues: {
-            title: article.title,
-            slug: article.slug,
-            summary: article.summary,
-            tags: article.tags,
-            isPublished: article.isPublished,
-          },
-          newValues: {
-            title: updatedArticle.title,
-            slug: updatedArticle.slug,
-            summary: updatedArticle.summary,
-            tags: updatedArticle.tags,
-            isPublished: updatedArticle.isPublished,
-          },
-          ipAddress: currentUser.ipAddress,
-          userAgent: currentUser.userAgent,
-        },
-        transaction,
-      );
-
-      return updatedArticle;
-    });
-  }
-
-  async publish(id: number, currentUser: CurrentUserPayload) {
-    const article = await this.prisma.knowledgeArticle.findUnique({
-      where: {
-        id,
-      },
-      select: {
-        id: true,
-        title: true,
-        isPublished: true,
-        createdById: true,
-      },
-    });
-
-    if (!article) {
-      throw new NotFoundException('Article not found');
-    }
-
-    const canPublish =
-      currentUser.role === UserRole.ADMIN ||
-      (currentUser.role === UserRole.IT_STAFF &&
-        article.createdById === currentUser.userId);
-
-    if (!canPublish) {
-      throw new ForbiddenException('Forbidden');
-    }
-
-    return this.prisma.$transaction(async (transaction) => {
-      const publishedArticle = await transaction.knowledgeArticle.update({
-        where: {
-          id,
-        },
-        data: {
-          isPublished: true,
-        },
-        select: {
-          id: true,
-          title: true,
-          slug: true,
-          summary: true,
-          content: true,
-          tags: true,
-          isPublished: true,
-          viewCount: true,
-          createdAt: true,
-          updatedAt: true,
-          createdBy: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              role: true,
-            },
-          },
-        },
-      });
-
-      if (!article.isPublished) {
         await this.auditLogsService.create(
           {
             actorId: currentUser.userId,
             entity: AuditLogEntity.KNOWLEDGE_ARTICLE,
             entityId: article.id,
-            action: AuditLogAction.PUBLISHED,
-            description: `Published knowledge article ${article.title}.`,
+            action,
+            description: `Updated knowledge article ${updatedArticle.title}.`,
             oldValues: {
-              isPublished: false,
+              title: article.title,
+              slug: article.slug,
+              summary: article.summary,
+              tags: article.tags,
+              isPublished: article.isPublished,
             },
             newValues: {
-              isPublished: true,
+              title: updatedArticle.title,
+              slug: updatedArticle.slug,
+              summary: updatedArticle.summary,
+              tags: updatedArticle.tags,
+              isPublished: updatedArticle.isPublished,
             },
             ipAddress: currentUser.ipAddress,
             userAgent: currentUser.userAgent,
           },
           transaction,
         );
-      }
 
-      return publishedArticle;
-    });
+        return updatedArticle;
+      },
+    );
+  }
+
+  async publish(id: number, currentUser: CurrentUserPayload) {
+    return runConsistentTransaction(
+      this.prisma,
+      [`article:${id}`],
+      async (transaction) => {
+        const article = await transaction.knowledgeArticle.findUnique({
+          where: {
+            id,
+          },
+          select: {
+            id: true,
+            title: true,
+            isPublished: true,
+            createdById: true,
+          },
+        });
+
+        if (!article) {
+          throw new NotFoundException('Article not found');
+        }
+
+        const canPublish =
+          currentUser.role === UserRole.ADMIN ||
+          (currentUser.role === UserRole.IT_STAFF &&
+            article.createdById === currentUser.userId);
+
+        if (!canPublish) {
+          throw new ForbiddenException('Forbidden');
+        }
+
+        const publishedArticle = await transaction.knowledgeArticle.update({
+          where: {
+            id,
+          },
+          data: {
+            isPublished: true,
+          },
+          select: {
+            id: true,
+            title: true,
+            slug: true,
+            summary: true,
+            content: true,
+            tags: true,
+            isPublished: true,
+            viewCount: true,
+            createdAt: true,
+            updatedAt: true,
+            createdBy: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+              },
+            },
+          },
+        });
+
+        if (!article.isPublished) {
+          await this.auditLogsService.create(
+            {
+              actorId: currentUser.userId,
+              entity: AuditLogEntity.KNOWLEDGE_ARTICLE,
+              entityId: article.id,
+              action: AuditLogAction.PUBLISHED,
+              description: `Published knowledge article ${article.title}.`,
+              oldValues: {
+                isPublished: false,
+              },
+              newValues: {
+                isPublished: true,
+              },
+              ipAddress: currentUser.ipAddress,
+              userAgent: currentUser.userAgent,
+            },
+            transaction,
+          );
+        }
+
+        return publishedArticle;
+      },
+    );
   }
 
   async remove(id: number, currentUser: CurrentUserPayload) {
-    const article = await this.prisma.knowledgeArticle.findUnique({
-      where: {
-        id,
-      },
-      select: {
-        id: true,
-        title: true,
-        slug: true,
-        isPublished: true,
-        createdById: true,
-      },
-    });
-
-    if (!article) {
-      throw new NotFoundException('Article not found');
-    }
-
-    const canDelete =
-      currentUser.role === UserRole.ADMIN ||
-      (currentUser.role === UserRole.IT_STAFF &&
-        article.createdById === currentUser.userId);
-
-    if (!canDelete) {
-      throw new ForbiddenException('Forbidden');
-    }
-
-    return this.prisma.$transaction(async (transaction) => {
-      const deletedArticle = await transaction.knowledgeArticle.delete({
-        where: {
-          id,
-        },
-        select: {
-          id: true,
-        },
-      });
-
-      await this.auditLogsService.create(
-        {
-          actorId: currentUser.userId,
-          entity: AuditLogEntity.KNOWLEDGE_ARTICLE,
-          entityId: article.id,
-          action: AuditLogAction.DELETED,
-          description: `Deleted knowledge article ${article.title}.`,
-          oldValues: {
-            title: article.title,
-            slug: article.slug,
-            isPublished: article.isPublished,
+    return runConsistentTransaction(
+      this.prisma,
+      ['article-slugs', `article:${id}`],
+      async (transaction) => {
+        const article = await transaction.knowledgeArticle.findUnique({
+          where: {
+            id,
           },
-          ipAddress: currentUser.ipAddress,
-          userAgent: currentUser.userAgent,
-        },
-        transaction,
-      );
+          select: {
+            id: true,
+            title: true,
+            slug: true,
+            isPublished: true,
+            createdById: true,
+          },
+        });
 
-      return deletedArticle;
-    });
+        if (!article) {
+          throw new NotFoundException('Article not found');
+        }
+
+        const canDelete =
+          currentUser.role === UserRole.ADMIN ||
+          (currentUser.role === UserRole.IT_STAFF &&
+            article.createdById === currentUser.userId);
+
+        if (!canDelete) {
+          throw new ForbiddenException('Forbidden');
+        }
+
+        const deletedArticle = await transaction.knowledgeArticle.delete({
+          where: {
+            id,
+          },
+          select: {
+            id: true,
+          },
+        });
+
+        await this.auditLogsService.create(
+          {
+            actorId: currentUser.userId,
+            entity: AuditLogEntity.KNOWLEDGE_ARTICLE,
+            entityId: article.id,
+            action: AuditLogAction.DELETED,
+            description: `Deleted knowledge article ${article.title}.`,
+            oldValues: {
+              title: article.title,
+              slug: article.slug,
+              isPublished: article.isPublished,
+            },
+            ipAddress: currentUser.ipAddress,
+            userAgent: currentUser.userAgent,
+          },
+          transaction,
+        );
+
+        return deletedArticle;
+      },
+    );
   }
 
   async suggestForTicket(

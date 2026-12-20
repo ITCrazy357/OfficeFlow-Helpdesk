@@ -1094,7 +1094,7 @@ describe('TicketsService', () => {
       role: UserRole.ADMIN,
     };
 
-    mockPrismaService.ticket.findUnique.mockResolvedValue({
+    mockTransaction.ticket.findUnique.mockResolvedValue({
       id: 5,
       title: 'Printer is unavailable',
       createdById: 2,

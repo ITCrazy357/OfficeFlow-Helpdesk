@@ -1,7 +1,7 @@
 import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { PrismaMariaDb } from '@prisma/adapter-mariadb';
-import { getDatabaseAdapterConfig } from './database.config';
+import { getDatabaseAdapterConfig, isTiDBCloud } from './database.config';
 import { assertDatabaseSchemaReady } from './schema-readiness';
 import { ConfigService } from '@nestjs/config';
 
@@ -12,15 +12,23 @@ export class PrismaService
   extends PrismaClient
   implements OnModuleInit, OnModuleDestroy
 {
+  private tidb: boolean;
+
+  get isTiDB(): boolean {
+    return this.tidb;
+  }
+
   constructor(config: ConfigService) {
+    const databaseUrl = config.getOrThrow<string>('DATABASE_URL');
     super({
       adapter: new PrismaMariaDb(
         getDatabaseAdapterConfig(
-          config.getOrThrow<string>('DATABASE_URL'),
+          databaseUrl,
           config.get<string>('DATABASE_SSL_CA_PATH'),
         ),
       ),
     });
+    this.tidb = isTiDBCloud(new URL(databaseUrl));
   }
 
   async onModuleInit() {
@@ -35,7 +43,11 @@ export class PrismaService
 
   async assertReady(): Promise<void> {
     // A connection alone does not prove that this release's schema is present.
-    await this.$queryRaw`SELECT 1`;
+    const [server] = await this.$queryRaw<
+      { version: string }[]
+    >`SELECT VERSION() AS version`;
+    // Self-hosted TiDB and private endpoints need the same transaction policy.
+    if (/\btidb\b/i.test(server?.version)) this.tidb = true;
     await assertDatabaseSchemaReady(this);
   }
 

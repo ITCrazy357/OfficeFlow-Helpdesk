@@ -4,6 +4,7 @@ import { getSafeErrorDetails } from '../common/diagnostics/request-diagnostics';
 
 describe('Database schema readiness', () => {
   const database = {
+    transactionGuard: { findFirst: jest.fn() },
     outboxEvent: { findFirst: jest.fn() },
     emailDelivery: { findFirst: jest.fn() },
     notification: { findFirst: jest.fn() },
@@ -29,6 +30,9 @@ describe('Database schema readiness', () => {
     database.outboxEvent.findFirst.mockResolvedValue(null);
     database.notification.findFirst.mockResolvedValue(null);
     await expect(assertDatabaseSchemaReady(client)).resolves.toBeUndefined();
+    expect(database.transactionGuard.findFirst).toHaveBeenCalledWith({
+      select: { scope: true, revision: true },
+    });
     expect(database.notification.findFirst).toHaveBeenCalledWith({
       select: { sourceEventId: true },
     });

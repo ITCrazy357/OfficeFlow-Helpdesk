@@ -11,7 +11,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator';
 import {
   DEFAULT_SLA_POLICY,
@@ -52,39 +52,43 @@ export class SlaPolicyService {
       calculateTicketDeadlines(new Date(), priority, config);
     }
     try {
-      return await runSerializableTransaction(this.prisma, async (tx) => {
-        const previous = await this.get(tx);
-        if (previous.version !== dto.version)
-          throw new ConflictException(
-            'SLA policy changed. Reload before saving',
+      return await runConsistentTransaction(
+        this.prisma,
+        ['sla-policy'],
+        async (tx) => {
+          const previous = await this.get(tx);
+          if (previous.version !== dto.version)
+            throw new ConflictException(
+              'SLA policy changed. Reload before saving',
+            );
+          const saved = await tx.slaPolicy.upsert({
+            where: { id: 1 },
+            create: {
+              id: 1,
+              config: config,
+            },
+            update: {
+              config: config,
+              version: { increment: 1 },
+            },
+          });
+          await this.audit.create(
+            {
+              actorId: actor.userId,
+              entity: AuditLogEntity.SLA_POLICY,
+              entityId: 1,
+              action: AuditLogAction.UPDATE,
+              description: 'Updated SLA policy for new tickets.',
+              oldValues: previous.config,
+              newValues: config,
+              ipAddress: actor.ipAddress,
+              userAgent: actor.userAgent,
+            },
+            tx,
           );
-        const saved = await tx.slaPolicy.upsert({
-          where: { id: 1 },
-          create: {
-            id: 1,
-            config: config,
-          },
-          update: {
-            config: config,
-            version: { increment: 1 },
-          },
-        });
-        await this.audit.create(
-          {
-            actorId: actor.userId,
-            entity: AuditLogEntity.SLA_POLICY,
-            entityId: 1,
-            action: AuditLogAction.UPDATE,
-            description: 'Updated SLA policy for new tickets.',
-            oldValues: previous.config,
-            newValues: config,
-            ipAddress: actor.ipAddress,
-            userAgent: actor.userAgent,
-          },
-          tx,
-        );
-        return { version: saved.version, config, updatedAt: saved.updatedAt };
-      });
+          return { version: saved.version, config, updatedAt: saved.updatedAt };
+        },
+      );
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&

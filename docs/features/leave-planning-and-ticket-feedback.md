@@ -25,7 +25,7 @@ API mới, đều yêu cầu đăng nhập:
 | `GET /api/leave-request/calendar?month=2035-01&page=1&departmentId=1` | Lịch phòng ban, phạm vi được kiểm tra ở server |
 | `POST /api/leave-request/preview` | Tính ngày công và xem số dư trước khi gửi, không giữ chỗ |
 
-`POST /api/leave-request` thêm `type: ANNUAL|UNPAID|SICK` và `period: FULL_DAY|MORNING|AFTERNOON`. Bỏ hai trường dùng ANNUAL/FULL_DAY cho đơn mới. Giữ chỗ, đơn, audit và outbox ghi trong cùng transaction Serializable có retry; từ chối/hủy giải phóng giữ chỗ theo trạng thái, không ghi sổ trừ/cộng lặp.
+`POST /api/leave-request` thêm `type: ANNUAL|UNPAID|SICK` và `period: FULL_DAY|MORNING|AFTERNOON`. Bỏ hai trường dùng ANNUAL/FULL_DAY cho đơn mới. Giữ chỗ, đơn, audit và outbox ghi trong cùng transaction có retry. MySQL dùng `Serializable`. TiDB dùng `RepeatableRead` và kiểm tra phiên bản của hạn mức theo nhân viên, tài khoản người gửi và người duyệt. Từ chối hoặc hủy đơn giải phóng giữ chỗ theo trạng thái, không ghi sổ trừ/cộng lặp.
 
 Các transaction tương tác của luồng nghỉ phép có giới hạn thực thi 30 giây và chờ lấy connection tối đa 10 giây, phù hợp hơn với database qua mạng so với mặc định 5 giây. Khi lưu hạn mức, API trả số dư từ dữ liệu đã kiểm tra và bản ghi vừa lưu trong cùng snapshot; không truy vấn toàn bộ số dư lần nữa. Xung đột P2034 vẫn được retry có giới hạn; lỗi hết thời gian P2028 không tự retry. Thay đổi này không cần migration hoặc biến môi trường mới.
 

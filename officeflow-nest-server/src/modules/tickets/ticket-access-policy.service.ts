@@ -6,7 +6,7 @@ import {
 import { type Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 
 export type TicketRecipient = {
   id: number;
@@ -26,7 +26,7 @@ export class TicketAccessPolicyService {
   ): Promise<TicketRecipient[]> {
     if (userIds.length === 0) return [];
     if (!transaction) {
-      return runSerializableTransaction(this.prisma, (tx) =>
+      return runConsistentTransaction(this.prisma, 'read', (tx) =>
         this.getRecipients(ticketId, userIds, tx),
       );
     }

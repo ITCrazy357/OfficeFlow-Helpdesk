@@ -6,6 +6,13 @@ datasource db {
   provider = "mysql"
 }
 
+model TransactionGuard {
+  scope    String @id @db.VarChar(64)
+  revision BigInt @default(1)
+
+  @@map("transaction_guards")
+}
+
 enum UserRole {
   ADMIN
   MANAGER

@@ -8,7 +8,7 @@ import { NotificationType, type Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { GetNotificationsQueryDto } from './dto/get-notifications-query.dto';
 import { TicketAccessPolicyService } from '../tickets/ticket-access-policy.service';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 
 type NotificationBatch = {
   userIds: number[];
@@ -94,17 +94,21 @@ export class NotificationsService {
   }
 
   async createdManyForTicket(ticketId: number, params: NotificationBatch) {
-    return runSerializableTransaction(this.prisma, async (transaction) => {
-      const recipients = await this.ticketAccess.getRecipients(
-        ticketId,
-        params.userIds,
-        transaction,
-      );
-      return this.createdMany(
-        { ...params, userIds: recipients.map((user) => user.id) },
-        transaction,
-      );
-    });
+    return runConsistentTransaction(
+      this.prisma,
+      [`ticket:${ticketId}`],
+      async (transaction) => {
+        const recipients = await this.ticketAccess.getRecipients(
+          ticketId,
+          params.userIds,
+          transaction,
+        );
+        return this.createdMany(
+          { ...params, userIds: recipients.map((user) => user.id) },
+          transaction,
+        );
+      },
+    );
   }
 
   async findMine(userId: number, query: GetNotificationsQueryDto) {

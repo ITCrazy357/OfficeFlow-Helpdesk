@@ -10,7 +10,7 @@ import {
   DashboardCacheInvalidatedEvent,
 } from '../../contracts/events/dashboard/dashboard-cache-invalidated.event';
 import type { SlaPolicyConfig } from './sla-policy';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 
 const ACTIVE_STATUSES: TicketStatus[] = [
   TicketStatus.OPEN,
@@ -92,112 +92,117 @@ export class SlaService {
       });
       let changed = 0;
       for (const candidate of candidates) {
-        changed += await runSerializableTransaction(this.prisma, async (tx) => {
-          const ticket = await tx.ticket.findUnique({
-            where: { id: candidate.id },
-            select: ticketSelect,
-          });
-          if (!ticket || !ACTIVE_STATUSES.includes(ticket.status)) return 0;
-          let breaches = 0;
-          const policy = ticket.slaPolicy as unknown as SlaPolicyConfig | null;
-          for (const milestone of ['RESPONSE', 'RESOLUTION'] as const) {
-            if (milestone === 'RESPONSE' && ticket.firstRespondedAt) continue;
-            const deadline =
-              milestone === 'RESPONSE'
-                ? ticket.firstResponseDueAt
-                : ticket.dueAt;
-            const warningAt =
-              milestone === 'RESPONSE'
-                ? ticket.responseWarningAt
-                : ticket.resolutionWarningAt;
-            if (!deadline) continue;
-            const recipients = [
-              ...new Set(
-                [ticket.createdById, ticket.assignedToId].filter(
-                  (id): id is number => id !== null,
+        changed += await runConsistentTransaction(
+          this.prisma,
+          [`ticket:${candidate.id}`],
+          async (tx) => {
+            const ticket = await tx.ticket.findUnique({
+              where: { id: candidate.id },
+              select: ticketSelect,
+            });
+            if (!ticket || !ACTIVE_STATUSES.includes(ticket.status)) return 0;
+            let breaches = 0;
+            const policy =
+              ticket.slaPolicy as unknown as SlaPolicyConfig | null;
+            for (const milestone of ['RESPONSE', 'RESOLUTION'] as const) {
+              if (milestone === 'RESPONSE' && ticket.firstRespondedAt) continue;
+              const deadline =
+                milestone === 'RESPONSE'
+                  ? ticket.firstResponseDueAt
+                  : ticket.dueAt;
+              const warningAt =
+                milestone === 'RESPONSE'
+                  ? ticket.responseWarningAt
+                  : ticket.resolutionWarningAt;
+              if (!deadline) continue;
+              const recipients = [
+                ...new Set(
+                  [ticket.createdById, ticket.assignedToId].filter(
+                    (id): id is number => id !== null,
+                  ),
                 ),
-              ),
-            ];
-            if (deadline <= now) {
-              const claimed = await tx.ticket.updateMany({
-                where: {
-                  id: ticket.id,
-                  status: { in: ACTIVE_STATUSES },
-                  ...(milestone === 'RESPONSE'
-                    ? {
-                        firstRespondedAt: null,
-                        firstResponseDueAt: { lte: now },
-                        firstResponseOverdue: false,
-                      }
-                    : { dueAt: { lte: now }, isOverdue: false }),
-                },
-                data:
-                  milestone === 'RESPONSE'
-                    ? { firstResponseOverdue: true }
-                    : { isOverdue: true },
-              });
-              if (!claimed.count) continue;
-              if (milestone === 'RESOLUTION') {
-                await this.outbox.enqueue(tx, {
-                  type: OUTBOX_EVENT_TYPES.TICKET_OVERDUE,
-                  payload: {
-                    ticketId: ticket.id,
-                    ticketTitle: ticket.title,
-                    recipientIds: recipients,
+              ];
+              if (deadline <= now) {
+                const claimed = await tx.ticket.updateMany({
+                  where: {
+                    id: ticket.id,
+                    status: { in: ACTIVE_STATUSES },
+                    ...(milestone === 'RESPONSE'
+                      ? {
+                          firstRespondedAt: null,
+                          firstResponseDueAt: { lte: now },
+                          firstResponseOverdue: false,
+                        }
+                      : { dueAt: { lte: now }, isOverdue: false }),
                   },
-                  deduplicationKey: `ticket-overdue:${ticket.id}`,
+                  data:
+                    milestone === 'RESPONSE'
+                      ? { firstResponseOverdue: true }
+                      : { isOverdue: true },
                 });
-              } else {
+                if (!claimed.count) continue;
+                if (milestone === 'RESOLUTION') {
+                  await this.outbox.enqueue(tx, {
+                    type: OUTBOX_EVENT_TYPES.TICKET_OVERDUE,
+                    payload: {
+                      ticketId: ticket.id,
+                      ticketTitle: ticket.title,
+                      recipientIds: recipients,
+                    },
+                    deduplicationKey: `ticket-overdue:${ticket.id}`,
+                  });
+                } else {
+                  await this.enqueueAlert(
+                    tx,
+                    ticket,
+                    milestone,
+                    'BREACHED',
+                    deadline,
+                    recipients,
+                  );
+                }
+                const manager = ticket.assignedTo?.manager;
+                const managerIds =
+                  policy?.escalation === 'ADMINS_AND_MANAGER' &&
+                  manager?.isActive &&
+                  !manager.isLocked &&
+                  manager.role !== UserRole.EMPLOYEE
+                    ? [manager.id]
+                    : [];
+                const escalationIds =
+                  policy && policy.escalation !== 'NONE'
+                    ? [
+                        ...new Set([
+                          ...admins.map((admin) => admin.id),
+                          ...managerIds,
+                        ]),
+                      ]
+                    : [];
+                if (escalationIds.length)
+                  await this.enqueueAlert(
+                    tx,
+                    ticket,
+                    milestone,
+                    'ESCALATED',
+                    deadline,
+                    escalationIds,
+                    managerIds[0] ?? null,
+                  );
+                breaches++;
+              } else if (policy && warningAt && warningAt <= now) {
                 await this.enqueueAlert(
                   tx,
                   ticket,
                   milestone,
-                  'BREACHED',
+                  'WARNING',
                   deadline,
                   recipients,
                 );
               }
-              const manager = ticket.assignedTo?.manager;
-              const managerIds =
-                policy?.escalation === 'ADMINS_AND_MANAGER' &&
-                manager?.isActive &&
-                !manager.isLocked &&
-                manager.role !== UserRole.EMPLOYEE
-                  ? [manager.id]
-                  : [];
-              const escalationIds =
-                policy && policy.escalation !== 'NONE'
-                  ? [
-                      ...new Set([
-                        ...admins.map((admin) => admin.id),
-                        ...managerIds,
-                      ]),
-                    ]
-                  : [];
-              if (escalationIds.length)
-                await this.enqueueAlert(
-                  tx,
-                  ticket,
-                  milestone,
-                  'ESCALATED',
-                  deadline,
-                  escalationIds,
-                  managerIds[0] ?? null,
-                );
-              breaches++;
-            } else if (policy && warningAt && warningAt <= now) {
-              await this.enqueueAlert(
-                tx,
-                ticket,
-                milestone,
-                'WARNING',
-                deadline,
-                recipients,
-              );
             }
-          }
-          return breaches;
-        });
+            return breaches;
+          },
+        );
       }
       if (changed) {
         await this.events.emitAsync(

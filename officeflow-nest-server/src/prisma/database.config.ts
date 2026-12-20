@@ -10,7 +10,7 @@ function isAiven(url: URL): boolean {
   return url.hostname.toLowerCase().endsWith('.aivencloud.com');
 }
 
-function isTiDBCloud(url: URL): boolean {
+export function isTiDBCloud(url: URL): boolean {
   return url.hostname.toLowerCase().endsWith('.tidbcloud.com');
 }
 

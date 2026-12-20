@@ -9,7 +9,7 @@ import * as bcrypt from 'bcrypt';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 import { PrismaService } from '../../prisma/prisma.service';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 import { LoginDto } from './dto/login.dto';
 import { REFRESH_TOKEN_TTL_MS } from './auth-cookie';
 
@@ -97,10 +97,11 @@ export class AuthService {
     }
 
     // Password verification is expensive, so keep it outside the transaction.
-    // The serializable read orders session creation against password/account
+    // The user guard orders session creation against password/account
     // changes, whose transactions also revoke all existing sessions.
-    const { session, currentUser } = await runSerializableTransaction(
+    const { session, currentUser } = await runConsistentTransaction(
       this.prisma,
+      [`user:${user.id}`],
       async (transaction) => {
         const currentUser = await transaction.user.findUnique({
           where: { id: user.id },
@@ -109,6 +110,7 @@ export class AuthService {
         if (
           !currentUser ||
           currentUser.passwordHash !== user.passwordHash ||
+          currentUser.email !== user.email ||
           !currentUser.isActive ||
           currentUser.isLocked
         ) {
@@ -165,7 +167,7 @@ export class AuthService {
     }
 
     if (currentToken.usedAt || currentToken.revokedAt) {
-      await this.revokeTokenFamily(currentToken.familyId);
+      await this.revokeTokenFamily(currentToken.familyId, currentToken.userId);
       throw new UnauthorizedException('Refresh token reuse detected');
     }
 
@@ -176,7 +178,7 @@ export class AuthService {
       !currentToken.user.isActive ||
       currentToken.user.isLocked
     ) {
-      await this.revokeTokenFamily(currentToken.familyId);
+      await this.revokeTokenFamily(currentToken.familyId, currentToken.userId);
       throw new UnauthorizedException('Invalid or expired refresh token');
     }
 
@@ -184,64 +186,80 @@ export class AuthService {
     const nextTokenId = randomUUID();
 
     try {
-      await this.prisma.$transaction(async (transaction) => {
-        const claimedToken = await transaction.refreshToken.updateMany({
-          where: {
-            id: currentToken.id,
-            tokenHash,
-            usedAt: null,
-            revokedAt: null,
-            expiresAt: { gt: now },
-          },
-          data: {
-            usedAt: now,
-            revokedAt: now,
-            replacedById: nextTokenId,
-          },
-        });
+      const activeUser = await runConsistentTransaction(
+        this.prisma,
+        [`user:${currentToken.userId}`],
+        async (transaction) => {
+          const activeUser = await transaction.user.findUnique({
+            where: { id: currentToken.userId },
+            select: { id: true, role: true, isActive: true, isLocked: true },
+          });
+          if (!activeUser?.isActive || activeUser.isLocked)
+            throw new RefreshTokenRaceError();
+          const rotatedAt = new Date();
+          const claimedToken = await transaction.refreshToken.updateMany({
+            where: {
+              id: currentToken.id,
+              tokenHash,
+              usedAt: null,
+              revokedAt: null,
+              expiresAt: { gt: rotatedAt },
+            },
+            data: {
+              usedAt: rotatedAt,
+              revokedAt: rotatedAt,
+              replacedById: nextTokenId,
+            },
+          });
 
-        if (claimedToken.count !== 1) {
-          throw new RefreshTokenRaceError();
-        }
+          if (claimedToken.count !== 1) {
+            throw new RefreshTokenRaceError();
+          }
 
-        await transaction.refreshToken.create({
-          data: {
-            id: nextTokenId,
-            tokenHash: hashRefreshToken(nextToken),
-            familyId: currentToken.familyId,
-            userId: currentToken.userId,
-            expiresAt: currentToken.expiresAt,
-            ipAddress: metadata.ipAddress,
-            userAgent: metadata.userAgent,
-          },
-        });
-      });
+          await transaction.refreshToken.create({
+            data: {
+              id: nextTokenId,
+              tokenHash: hashRefreshToken(nextToken),
+              familyId: currentToken.familyId,
+              userId: currentToken.userId,
+              expiresAt: currentToken.expiresAt,
+              ipAddress: metadata.ipAddress,
+              userAgent: metadata.userAgent,
+            },
+          });
+          return activeUser;
+        },
+      );
+      return {
+        accessToken: this.signAccessToken(activeUser, nextTokenId),
+        refreshToken: nextToken,
+        refreshTokenExpiresAt: currentToken.expiresAt,
+      };
     } catch (error) {
       if (error instanceof RefreshTokenRaceError) {
-        await this.revokeTokenFamily(currentToken.familyId);
+        await this.revokeTokenFamily(
+          currentToken.familyId,
+          currentToken.userId,
+        );
         throw new UnauthorizedException('Refresh token reuse detected');
       }
 
       throw error;
     }
-
-    return {
-      accessToken: this.signAccessToken(currentToken.user, nextTokenId),
-      refreshToken: nextToken,
-      refreshTokenExpiresAt: currentToken.expiresAt,
-    };
   }
 
-  private async revokeTokenFamily(familyId: string) {
-    await this.prisma.refreshToken.updateMany({
-      where: {
-        familyId,
-        revokedAt: null,
-      },
-      data: {
-        revokedAt: new Date(),
-      },
-    });
+  private async revokeTokenFamily(familyId: string, userId: number) {
+    await runConsistentTransaction(this.prisma, [`user:${userId}`], (tx) =>
+      tx.refreshToken.updateMany({
+        where: {
+          familyId,
+          revokedAt: null,
+        },
+        data: {
+          revokedAt: new Date(),
+        },
+      }),
+    );
   }
 
   async logout(refreshToken: string | null) {
@@ -251,24 +269,26 @@ export class AuthService {
 
     const storedToken = await this.prisma.refreshToken.findUnique({
       where: { tokenHash: hashRefreshToken(refreshToken) },
-      select: { familyId: true },
+      select: { familyId: true, userId: true },
     });
 
     if (storedToken) {
-      await this.revokeTokenFamily(storedToken.familyId);
+      await this.revokeTokenFamily(storedToken.familyId, storedToken.userId);
     }
   }
 
   async logoutAll(userId: number) {
-    await this.prisma.refreshToken.updateMany({
-      where: {
-        userId,
-        revokedAt: null,
-      },
-      data: {
-        revokedAt: new Date(),
-      },
-    });
+    await runConsistentTransaction(this.prisma, [`user:${userId}`], (tx) =>
+      tx.refreshToken.updateMany({
+        where: {
+          userId,
+          revokedAt: null,
+        },
+        data: {
+          revokedAt: new Date(),
+        },
+      }),
+    );
   }
 
   async getMe(userId: number) {

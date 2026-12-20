@@ -31,7 +31,7 @@ Không kết hợp `queue` với `assignedToId`, hoặc `activeOnly=true` với 
 
 Danh sách chứa 1–10 ID nguyên dương, không trùng nhau. Người nhận phải là ADMIN/IT_STAFF đang hoạt động và không bị khóa. Mọi ticket phải còn tồn tại và đang OPEN/IN_PROGRESS.
 
-Toàn bộ nhóm chạy trong một transaction Serializable, dùng cơ chế thử lại khi xung đột hiện có. Mỗi thay đổi giữ lịch sử, audit và sự kiện outbox như giao một ticket. Bất kỳ bước nào thất bại sẽ hoàn tác cả nhóm; ticket đã thuộc người nhận được bỏ qua, không tạo thêm thông báo.
+Toàn bộ nhóm chạy trong một transaction. MySQL dùng `Serializable`. TiDB dùng `RepeatableRead` và kiểm tra phiên bản của từng ticket cùng người nhận. Nếu có xung đột ghi, backend thử lại cả nhóm trong giới hạn cho phép. Mỗi thay đổi giữ lịch sử, audit và sự kiện outbox như giao một ticket. Bất kỳ bước nào thất bại sẽ hoàn tác cả nhóm. Ticket đã thuộc người nhận được bỏ qua, không tạo thêm thông báo.
 
 Kết quả: `{ assignedCount, unchangedCount }`. Không cần migration database. Đây là thao tác giao lại rõ ràng: nhóm ticket đã có người xử lý có thể được chuyển sang người nhận mới.
 

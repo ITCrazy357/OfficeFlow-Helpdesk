@@ -267,14 +267,33 @@ tested backup-restore procedure instead of improvising SQL on production.
   migration. If connection creation still times out, investigate connectivity
   from Render to the database; longer timeouts cannot repair a blocked route.
 
+- **Prisma P2039 on TiDB at transaction startup**
+  Check the failing operation and database type before interpreting the code.
+  The backend recognizes TiDB Cloud hosts and checks the server version during
+  readiness for private endpoints. MySQL and Aiven retain `Serializable` for
+  protected operations. TiDB uses `RepeatableRead` and checks revisions in
+  `transaction_guards` for conflicting writes. Read snapshots skip those writes.
+  A generic P2039 alone does not trigger a retry.
+
+  Apply `20261220120000_add_transaction_guards` through the normal migration
+  step before starting this release. The migration adds an empty table on
+  both engines. Keep guard rows while writers are running. All writers for a
+  resource must use the same guard policy, including background workers.
+  Drain older writers during the rollout. No TLS or URL change is required.
+  Verify readiness, login, refresh and a protected write after deployment.
+
+  Locally, generate Prisma Client and run `npm run test:tidb` with Docker.
+  It uses a temporary loopback database, applies the new migration and builds
+  the remaining test schema from Prisma. `npm run test:integration` exercises
+  the complete migration history on disposable MySQL and Redis.
+
 - **Prisma P2028 / `transactionFailure: expired` when saving leave allowance:**
   interactive transactions previously used Prisma's 5000 ms default. Database
   round trips can exceed that budget even when the database remains reachable.
   Leave operations now use a bounded 30000 ms execution budget and 10000 ms
   connection-acquisition wait; saving an allowance also reuses the validated
-  balance instead of querying it twice. Serializable isolation, version checks,
-  and audit rollback remain enforced. P2028 is not automatically retried.
-  Deploy the updated backend; no migration or environment change is needed.
+  balance instead of querying it twice. Version checks and audit rollback
+  remain enforced. P2028 is not automatically retried.
   After deployment, save an allowance and verify the returned version/balance.
   If expiry persists, check query timings, lock waits and network latency before
   changing timeouts again. Connection URL `connectTimeout`/`acquireTimeout` are

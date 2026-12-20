@@ -17,7 +17,7 @@ import {
 } from '@prisma/client';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SlaPolicyService } from '../sla/sla-policy.service';
 import {
@@ -156,8 +156,9 @@ export class LeavePlanningService {
   ) {
     if (actor.role !== UserRole.ADMIN)
       throw new ForbiddenException('Forbidden');
-    return runSerializableTransaction(
+    return runConsistentTransaction(
       this.prisma,
+      [`leave:${userId}`],
       async (tx) => {
         const user = await tx.user.findUnique({
           where: { id: userId },
@@ -192,7 +193,7 @@ export class LeavePlanningService {
           },
           tx,
         );
-        // Usage cannot change inside this Serializable snapshot. Reuse it instead
+        // The allowance and new requests share a guard. Reuse the balance instead
         // of reading the full balance again before the transaction can commit.
         return {
           ...previous,

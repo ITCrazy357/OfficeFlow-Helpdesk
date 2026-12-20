@@ -19,7 +19,10 @@ import { AuditLogsService } from '../audit-logs/audit-logs.service';
 import { OutboxService } from '../../platform/outbox/outbox.service';
 import { OUTBOX_EVENT_TYPES } from '../../contracts/events/outbox-events';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import {
+  guardRelatedUser,
+  runConsistentTransaction,
+} from '../../common/database/consistent-transaction.util';
 import { assertTicketAssignee } from '../users/user-lifecycle.policy';
 import {
   DASHBOARD_CACHE_INVALIDATE_EVENT,
@@ -155,8 +158,9 @@ export class TicketWorkflowService {
       throw new BadRequestException('At least one field is required');
     }
 
-    const { ticket, updatedTicket } = await runSerializableTransaction(
+    const { ticket, updatedTicket } = await runConsistentTransaction(
       this.prisma,
+      [`ticket:${id}`],
       async (transaction) => {
         // Authorization reads and the write share one serializable snapshot.
         const ticket = await transaction.ticket.findUnique({
@@ -308,8 +312,9 @@ export class TicketWorkflowService {
     });
     const actorName = actor?.name || 'Someone';
 
-    const result = await runSerializableTransaction(
+    const result = await runConsistentTransaction(
       this.prisma,
+      [`ticket:${id}`],
       async (transaction) => {
         const currentTicket = await transaction.ticket.findUnique({
           where: {
@@ -340,6 +345,11 @@ export class TicketWorkflowService {
           nextStatus === TicketStatus.IN_PROGRESS &&
           currentTicket.assignedTo
         ) {
+          await guardRelatedUser(
+            this.prisma,
+            transaction,
+            currentTicket.assignedTo.id,
+          );
           await assertTicketAssignee(transaction, currentTicket.assignedTo.id);
         }
 
@@ -478,83 +488,87 @@ export class TicketWorkflowService {
   }
 
   async remove(id: number, currentUser: CurrentUserPayload) {
-    const ticket = await this.prisma.ticket.findUnique({
-      where: { id },
-      select: {
-        id: true,
-        title: true,
-        createdById: true,
-        status: true,
-        attachments: {
+    await runConsistentTransaction(
+      this.prisma,
+      [`ticket:${id}`],
+      async (transaction) => {
+        const ticket = await transaction.ticket.findUnique({
+          where: { id },
           select: {
             id: true,
-            fileUrl: true,
-            publicId: true,
-            resourceType: true,
-            deliveryType: true,
+            title: true,
+            createdById: true,
+            status: true,
+            attachments: {
+              select: {
+                id: true,
+                fileUrl: true,
+                publicId: true,
+                resourceType: true,
+                deliveryType: true,
+              },
+            },
           },
-        },
-      },
-    });
+        });
 
-    if (!ticket) {
-      throw new NotFoundException('Ticket not found');
-    }
-
-    const canDelete =
-      currentUser.role === UserRole.ADMIN ||
-      (currentUser.role === UserRole.EMPLOYEE &&
-        ticket.createdById === currentUser.userId &&
-        ticket.status === TicketStatus.OPEN);
-
-    if (!canDelete) {
-      throw new ForbiddenException('Forbidden');
-    }
-
-    await this.prisma.$transaction(async (transaction) => {
-      await transaction.ticket.delete({
-        where: { id },
-      });
-
-      await this.auditLogsService.create(
-        {
-          actorId: currentUser.userId,
-          entity: AuditLogEntity.TICKET,
-          entityId: ticket.id,
-          action: AuditLogAction.DELETED,
-          description: `Deleted ticket ${ticket.title}.`,
-          oldValues: {
-            title: ticket.title,
-            status: ticket.status,
-            createdById: ticket.createdById,
-          },
-          ipAddress: currentUser.ipAddress,
-          userAgent: currentUser.userAgent,
-        },
-        transaction,
-      );
-
-      for (const attachment of ticket.attachments) {
-        if (!attachment.publicId) {
-          continue;
+        if (!ticket) {
+          throw new NotFoundException('Ticket not found');
         }
 
-        await this.outboxService.enqueue(transaction, {
-          type: OUTBOX_EVENT_TYPES.CLOUDINARY_ASSET_DELETE,
-          payload: {
-            publicId: attachment.publicId,
-            resourceType: resolveCloudinaryResourceType(
-              attachment.resourceType,
-              attachment.fileUrl,
-            ),
-            deliveryType: resolveCloudinaryDeliveryType(
-              attachment.deliveryType,
-            ),
-          },
-          deduplicationKey: `cloudinary-delete:ticket:${ticket.id}:attachment:${attachment.id}`,
+        const canDelete =
+          currentUser.role === UserRole.ADMIN ||
+          (currentUser.role === UserRole.EMPLOYEE &&
+            ticket.createdById === currentUser.userId &&
+            ticket.status === TicketStatus.OPEN);
+
+        if (!canDelete) {
+          throw new ForbiddenException('Forbidden');
+        }
+
+        await transaction.ticket.delete({
+          where: { id },
         });
-      }
-    });
+
+        await this.auditLogsService.create(
+          {
+            actorId: currentUser.userId,
+            entity: AuditLogEntity.TICKET,
+            entityId: ticket.id,
+            action: AuditLogAction.DELETED,
+            description: `Deleted ticket ${ticket.title}.`,
+            oldValues: {
+              title: ticket.title,
+              status: ticket.status,
+              createdById: ticket.createdById,
+            },
+            ipAddress: currentUser.ipAddress,
+            userAgent: currentUser.userAgent,
+          },
+          transaction,
+        );
+
+        for (const attachment of ticket.attachments) {
+          if (!attachment.publicId) {
+            continue;
+          }
+
+          await this.outboxService.enqueue(transaction, {
+            type: OUTBOX_EVENT_TYPES.CLOUDINARY_ASSET_DELETE,
+            payload: {
+              publicId: attachment.publicId,
+              resourceType: resolveCloudinaryResourceType(
+                attachment.resourceType,
+                attachment.fileUrl,
+              ),
+              deliveryType: resolveCloudinaryDeliveryType(
+                attachment.deliveryType,
+              ),
+            },
+            deduplicationKey: `cloudinary-delete:ticket:${ticket.id}:attachment:${attachment.id}`,
+          });
+        }
+      },
+    );
 
     await this.eventEmitter.emitAsync(
       DASHBOARD_CACHE_INVALIDATE_EVENT,
@@ -569,115 +583,127 @@ export class TicketWorkflowService {
     linkTicketAssetDto: LinkTicketAssetDto,
     currentUser: CurrentUserPayload,
   ) {
-    const [ticket, asset] = await Promise.all([
-      this.query.canGetById(ticketId, currentUser),
-      this.prisma.asset.findUnique({
-        where: {
-          id: linkTicketAssetDto.assetId,
-        },
-        select: {
-          id: true,
-          assignedToId: true,
-        },
-      }),
-    ]);
-
-    if (!asset) {
-      throw new NotFoundException('Asset not found');
-    }
-
-    const canManage =
-      currentUser.role === UserRole.ADMIN ||
-      currentUser.role === UserRole.IT_STAFF;
-
-    // Users without asset-management access can only link their own asset.
-    if (!canManage && asset.assignedToId !== currentUser.userId) {
-      throw new ForbiddenException(
-        'You may only link an asset assigned to you',
-      );
-    }
-
-    return this.prisma.$transaction(async (transaction) => {
-      const updatedTicket = await transaction.ticket.update({
-        where: {
-          id: ticketId,
-        },
-        data: {
-          assetId: asset.id,
-        },
-        include: {
-          asset: {
+    return runConsistentTransaction(
+      this.prisma,
+      [`ticket:${ticketId}`, `asset:${linkTicketAssetDto.assetId}`],
+      async (transaction) => {
+        const [ticket, asset] = await Promise.all([
+          this.query.canGetById(ticketId, currentUser, transaction),
+          transaction.asset.findUnique({
+            where: {
+              id: linkTicketAssetDto.assetId,
+            },
             select: {
               id: true,
-              assetTag: true,
-              name: true,
-              type: true,
-              status: true,
+              assignedToId: true,
+            },
+          }),
+        ]);
+
+        if (!asset) {
+          throw new NotFoundException('Asset not found');
+        }
+
+        const canManage =
+          currentUser.role === UserRole.ADMIN ||
+          currentUser.role === UserRole.IT_STAFF;
+
+        // Users without asset-management access can only link their own asset.
+        if (!canManage && asset.assignedToId !== currentUser.userId) {
+          throw new ForbiddenException(
+            'You may only link an asset assigned to you',
+          );
+        }
+
+        const updatedTicket = await transaction.ticket.update({
+          where: {
+            id: ticketId,
+          },
+          data: {
+            assetId: asset.id,
+          },
+          include: {
+            asset: {
+              select: {
+                id: true,
+                assetTag: true,
+                name: true,
+                type: true,
+                status: true,
+              },
             },
           },
-        },
-      });
+        });
 
-      if (ticket.asset?.id !== asset.id) {
-        await this.auditLogsService.create(
-          {
-            actorId: currentUser.userId,
-            entity: AuditLogEntity.TICKET,
-            entityId: ticket.id,
-            action: AuditLogAction.LINKED,
-            description: `Linked asset to ticket ${ticket.title}.`,
-            oldValues: {
-              assetId: ticket.asset?.id ?? null,
+        if (ticket.asset?.id !== asset.id) {
+          await this.auditLogsService.create(
+            {
+              actorId: currentUser.userId,
+              entity: AuditLogEntity.TICKET,
+              entityId: ticket.id,
+              action: AuditLogAction.LINKED,
+              description: `Linked asset to ticket ${ticket.title}.`,
+              oldValues: {
+                assetId: ticket.asset?.id ?? null,
+              },
+              newValues: {
+                assetId: asset.id,
+              },
+              ipAddress: currentUser.ipAddress,
+              userAgent: currentUser.userAgent,
             },
-            newValues: {
-              assetId: asset.id,
-            },
-            ipAddress: currentUser.ipAddress,
-            userAgent: currentUser.userAgent,
-          },
-          transaction,
-        );
-      }
+            transaction,
+          );
+        }
 
-      return updatedTicket;
-    });
+        return updatedTicket;
+      },
+    );
   }
 
   async unlinkAsset(ticketId: number, currentUser: CurrentUserPayload) {
-    const ticket = await this.query.canGetById(ticketId, currentUser);
-
-    return this.prisma.$transaction(async (transaction) => {
-      const updatedTicket = await transaction.ticket.update({
-        where: {
-          id: ticketId,
-        },
-        data: {
-          assetId: null,
-        },
-      });
-
-      if (ticket.asset) {
-        await this.auditLogsService.create(
-          {
-            actorId: currentUser.userId,
-            entity: AuditLogEntity.TICKET,
-            entityId: ticket.id,
-            action: AuditLogAction.UNLINKED,
-            description: `Unlinked asset from ticket ${ticket.title}.`,
-            oldValues: {
-              assetId: ticket.asset.id,
-            },
-            newValues: {
-              assetId: null,
-            },
-            ipAddress: currentUser.ipAddress,
-            userAgent: currentUser.userAgent,
-          },
+    return runConsistentTransaction(
+      this.prisma,
+      [`ticket:${ticketId}`],
+      async (transaction) => {
+        const ticket = await this.query.canGetById(
+          ticketId,
+          currentUser,
           transaction,
         );
-      }
 
-      return updatedTicket;
-    });
+        const updatedTicket = await transaction.ticket.update({
+          where: {
+            id: ticketId,
+          },
+          data: {
+            assetId: null,
+          },
+        });
+
+        if (ticket.asset) {
+          await this.auditLogsService.create(
+            {
+              actorId: currentUser.userId,
+              entity: AuditLogEntity.TICKET,
+              entityId: ticket.id,
+              action: AuditLogAction.UNLINKED,
+              description: `Unlinked asset from ticket ${ticket.title}.`,
+              oldValues: {
+                assetId: ticket.asset.id,
+              },
+              newValues: {
+                assetId: null,
+              },
+              ipAddress: currentUser.ipAddress,
+              userAgent: currentUser.userAgent,
+            },
+            transaction,
+          );
+        }
+
+        return updatedTicket;
+      },
+    );
   }
 }

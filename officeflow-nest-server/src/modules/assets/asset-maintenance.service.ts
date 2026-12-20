@@ -13,7 +13,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditLogsService } from '../audit-logs/audit-logs.service';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator';
 import {
   assetCareDates,
@@ -94,34 +94,38 @@ export class AssetMaintenanceService {
       throw new BadRequestException(
         'Title must contain at least two characters',
       );
-    return runSerializableTransaction(this.prisma, async (tx) => {
-      const asset = await this.requireAsset(assetId, tx);
-      if (asset.status === 'LOST' || asset.status === 'RETIRED')
-        throw new BadRequestException(
-          'Cannot schedule maintenance for a lost or retired asset',
-        );
-      const record = await tx.assetMaintenance.create({
-        data: {
+    return runConsistentTransaction(
+      this.prisma,
+      [`asset:${assetId}`],
+      async (tx) => {
+        const asset = await this.requireAsset(assetId, tx);
+        if (asset.status === 'LOST' || asset.status === 'RETIRED')
+          throw new BadRequestException(
+            'Cannot schedule maintenance for a lost or retired asset',
+          );
+        const record = await tx.assetMaintenance.create({
+          data: {
+            assetId,
+            title: dto.title.trim(),
+            kind: dto.kind,
+            scheduledFor,
+            vendor: dto.vendor?.trim() || null,
+            notes: dto.notes?.trim() || null,
+            createdById: actor.userId,
+          },
+        });
+        await this.recordAudit(
+          tx,
+          actor,
           assetId,
-          title: dto.title.trim(),
-          kind: dto.kind,
-          scheduledFor,
-          vendor: dto.vendor?.trim() || null,
-          notes: dto.notes?.trim() || null,
-          createdById: actor.userId,
-        },
-      });
-      await this.recordAudit(
-        tx,
-        actor,
-        assetId,
-        record.id,
-        'Created maintenance schedule',
-        null,
-        record,
-      );
-      return record;
-    });
+          record.id,
+          'Created maintenance schedule',
+          null,
+          record,
+        );
+        return record;
+      },
+    );
   }
 
   async update(
@@ -196,37 +200,42 @@ export class AssetMaintenanceService {
     }) => Prisma.AssetMaintenanceUpdateManyMutationInput,
   ) {
     this.assertManager(actor);
-    return runSerializableTransaction(this.prisma, async (tx) => {
-      const before = await tx.assetMaintenance.findFirst({
-        where: { id, assetId },
-      });
-      if (!before) throw new NotFoundException('Maintenance record not found');
-      if (before.status !== 'PLANNED' || before.version !== version)
-        throw new ConflictException(
-          'Maintenance record changed or already finalized. Reload before saving',
+    return runConsistentTransaction(
+      this.prisma,
+      [`asset:${assetId}`],
+      async (tx) => {
+        const before = await tx.assetMaintenance.findFirst({
+          where: { id, assetId },
+        });
+        if (!before)
+          throw new NotFoundException('Maintenance record not found');
+        if (before.status !== 'PLANNED' || before.version !== version)
+          throw new ConflictException(
+            'Maintenance record changed or already finalized. Reload before saving',
+          );
+        const claimed = await tx.assetMaintenance.updateMany({
+          where: { id, assetId, status: 'PLANNED', version },
+          data: { ...data(before), version: { increment: 1 } },
+        });
+        if (!claimed.count)
+          throw new ConflictException(
+            'Maintenance record changed. Reload before saving',
+          );
+        const after = await tx.assetMaintenance.findUniqueOrThrow({
+          where: { id },
+        });
+        await this.recordAudit(
+          tx,
+          actor,
+          assetId,
+          id,
+          'Updated maintenance record',
+          before,
+          after,
         );
-      const claimed = await tx.assetMaintenance.updateMany({
-        where: { id, assetId, status: 'PLANNED', version },
-        data: { ...data(before), version: { increment: 1 } },
-      });
-      if (!claimed.count)
-        throw new ConflictException(
-          'Maintenance record changed. Reload before saving',
-        );
-      const after = await tx.assetMaintenance.findUniqueOrThrow({
-        where: { id },
-      });
-      await this.recordAudit(
-        tx,
-        actor,
-        assetId,
-        id,
-        'Updated maintenance record',
-        before,
-        after,
-      );
-      return after;
-    });
+        return after;
+      },
+    );
   }
 
   private async recordAudit(

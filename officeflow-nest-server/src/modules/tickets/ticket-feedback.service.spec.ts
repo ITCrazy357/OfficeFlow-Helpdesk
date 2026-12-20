@@ -58,7 +58,12 @@ describe('Requester ticket results and feedback', () => {
     db.ticket.updateMany.mockResolvedValue({ count: 1 });
     db.ticketFeedback.findUnique.mockResolvedValue(null);
     db.ticketFeedback.create.mockResolvedValue({ score: 5, comment: null });
-    db.user.findUnique.mockResolvedValue({ name: 'Người gửi' });
+    db.user.findUnique.mockResolvedValue({
+      isActive: true,
+      isLocked: false,
+      role: 'IT_STAFF',
+      name: 'Người gửi',
+    });
   });
   it('only the creator confirms, even when the caller is ADMIN', async () => {
     await expect(
@@ -111,6 +116,19 @@ describe('Requester ticket results and feedback', () => {
     expect(audit.create).not.toHaveBeenCalled();
     expect(outbox.enqueue).not.toHaveBeenCalled();
   });
+  it('does not reopen work under a deactivated assignee', async () => {
+    db.user.findUnique.mockResolvedValueOnce({ isActive: false });
+    await expect(
+      service.reopen(
+        5,
+        { resolutionVersion: 2, reason: 'Still broken' },
+        requester,
+      ),
+    ).rejects.toThrow('inactive user');
+    expect(db.ticket.updateMany).not.toHaveBeenCalled();
+    expect(outbox.enqueue).not.toHaveBeenCalled();
+  });
+
   it('requires a useful reopen reason, keeps assignment/SLA and records the reason in the discussion', async () => {
     await expect(
       service.reopen(5, { resolutionVersion: 2, reason: '  no  ' }, requester),

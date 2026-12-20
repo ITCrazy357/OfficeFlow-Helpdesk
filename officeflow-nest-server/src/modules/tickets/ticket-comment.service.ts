@@ -4,7 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { OutboxService } from '../../platform/outbox/outbox.service';
 import { OUTBOX_EVENT_TYPES } from '../../contracts/events/outbox-events';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator';
-import { runSerializableTransaction } from '../../common/database/serializable-transaction.util';
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 import { CreateTicketCommentDto } from './dto/create-ticket-comment.dto';
 import { TicketAccessPolicyService } from './ticket-access-policy.service';
 import { createTicketHistory } from './ticket-history.util';
@@ -21,8 +21,9 @@ export class TicketCommentService {
     createCommentDto: CreateTicketCommentDto,
     currentUser: CurrentUserPayload,
   ) {
-    const comment = await runSerializableTransaction(
+    const comment = await runConsistentTransaction(
       this.prisma,
+      [`ticket:${ticketId}`],
       async (transaction) => {
         await this.access.canAccessTicket(ticketId, currentUser, transaction);
         const createdComment = await transaction.ticketComment.create({
@@ -104,27 +105,31 @@ export class TicketCommentService {
   // Lấy nội dung comment
 
   async getComments(ticketId: number, currentUser: CurrentUserPayload) {
-    return runSerializableTransaction(this.prisma, async (transaction) => {
-      await this.access.canAccessTicket(ticketId, currentUser, transaction);
-      return transaction.ticketComment.findMany({
-        where: { ticketId },
-        orderBy: {
-          createdAt: 'asc',
-        },
-        select: {
-          id: true,
-          content: true,
-          createdAt: true,
-          author: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              role: true,
+    return runConsistentTransaction(
+      this.prisma,
+      'read',
+      async (transaction) => {
+        await this.access.canAccessTicket(ticketId, currentUser, transaction);
+        return transaction.ticketComment.findMany({
+          where: { ticketId },
+          orderBy: {
+            createdAt: 'asc',
+          },
+          select: {
+            id: true,
+            content: true,
+            createdAt: true,
+            author: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+              },
             },
           },
-        },
-      });
-    });
+        });
+      },
+    );
   }
 }

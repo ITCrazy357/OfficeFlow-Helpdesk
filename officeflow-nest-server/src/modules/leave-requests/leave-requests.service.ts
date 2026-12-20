@@ -1,4 +1,9 @@
 import {
+  guardRelatedUser,
+  runConsistentTransaction,
+  TransactionConflictException,
+} from '../../common/database/consistent-transaction.util';
+import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
@@ -72,8 +77,6 @@ function dtoDate(date: Date) {
 
 @Injectable()
 export class LeaveRequestService {
-  private static readonly MAX_CREATE_ATTEMPTS = 2;
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly auditLogsService: AuditLogsService,
@@ -81,7 +84,7 @@ export class LeaveRequestService {
     private readonly planning: LeavePlanningService,
   ) {}
 
-  private async createInSerializableTransaction(
+  private async createInTransaction(
     currentUser: CurrentUserPayload,
     startDate: Date,
     endDate: Date,
@@ -90,175 +93,155 @@ export class LeaveRequestService {
   ) {
     const requesterId = currentUser.userId;
 
-    for (
-      let attempt = 1;
-      attempt <= LeaveRequestService.MAX_CREATE_ATTEMPTS;
-      attempt += 1
-    ) {
-      try {
-        return await this.prisma.$transaction(
-          async (tx) => {
-            const requester = await tx.user.findUnique({
-              where: {
-                id: requesterId,
-              },
-              select: {
-                manager: {
-                  select: {
-                    id: true,
-                    role: true,
-                    isActive: true,
-                    isLocked: true,
-                  },
-                },
-              },
-            });
-
-            if (!requester) {
-              throw new UnauthorizedException(
-                'Authenticated user no longer exists',
-              );
-            }
-
-            const manager = requester.manager;
-
-            if (!manager || !manager.isActive || manager.isLocked) {
-              throw new UnprocessableEntityException(
-                'Assigned manager is not available for leave approval',
-              );
-            }
-
-            const canApprove =
-              manager.role === UserRole.MANAGER ||
-              manager.role === UserRole.ADMIN;
-
-            if (!canApprove) {
-              throw new UnprocessableEntityException(
-                'Assigned manager cannot approve leave requests',
-              );
-            }
-
-            if (manager.id === requesterId) {
-              throw new UnprocessableEntityException(
-                'You cannot be the approver of your own leave request',
-              );
-            }
-
-            const plan = await this.planning.plan(tx, dto);
-            const type = dto.type ?? LeaveType.ANNUAL;
-            const period = dto.period ?? LeavePeriod.FULL_DAY;
-            const existing = await tx.leaveRequest.findFirst({
-              where: {
-                requesterId,
-                status: {
-                  in: [LeaveStatus.PENDING, LeaveStatus.APPROVED],
-                },
-                startDate: {
-                  lte: endDate,
-                },
-                endDate: {
-                  gte: startDate,
-                },
-                OR: [
-                  { type: LeaveType.LEGACY },
-                  {
-                    days: {
-                      some: { date: { in: plan.days.map((day) => day.date) } },
-                    },
-                  },
-                ],
-                ...(period !== LeavePeriod.FULL_DAY
-                  ? {
-                      period: { in: [LeavePeriod.FULL_DAY, period] },
-                    }
-                  : {}),
-              },
+    return runConsistentTransaction(
+      this.prisma,
+      [`user:${requesterId}`, `leave:${requesterId}`],
+      async (tx) => {
+        const requester = await tx.user.findUnique({
+          where: {
+            id: requesterId,
+          },
+          select: {
+            manager: {
               select: {
                 id: true,
+                role: true,
+                isActive: true,
+                isLocked: true,
               },
-            });
-
-            if (existing) {
-              throw new ConflictException(
-                'Leave request overlaps with an existing request',
-              );
-            }
-
-            if (type === LeaveType.ANNUAL)
-              await this.planning.assertAvailable(tx, requesterId, plan.days);
-
-            const leaveRequest = await tx.leaveRequest.create({
-              data: {
-                requesterId,
-                approverId: manager.id,
-                startDate,
-                endDate,
-                reason,
-                type,
-                period,
-                calendarSnapshot: plan.calendar,
-                days: { create: plan.days },
-              },
-              select: leaveRequestDetailSelect,
-            });
-
-            await this.auditLogsService.create(
-              {
-                actorId: requesterId,
-                entity: AuditLogEntity.LEAVE_REQUEST,
-                entityId: leaveRequest.id,
-                action: AuditLogAction.CREATE,
-                description: `Created leave request ${leaveRequest.id}.`,
-                newValues: {
-                  requesterId,
-                  approverId: manager.id,
-                  status: LeaveStatus.PENDING,
-                  startDate: dtoDate(startDate),
-                  endDate: dtoDate(endDate),
-                  type,
-                  period,
-                  workingDays:
-                    plan.days.reduce((sum, day) => sum + day.halfDays, 0) / 2,
-                },
-                ipAddress: currentUser.ipAddress,
-                userAgent: currentUser.userAgent,
-              },
-              tx,
-            );
-
-            await this.outboxService.enqueue(tx, {
-              type: OUTBOX_EVENT_TYPES.LEAVE_REQUESTED,
-              payload: {
-                leaveRequestId: leaveRequest.id,
-              },
-              deduplicationKey: `leave-requested:${leaveRequest.id}`,
-            });
-
-            return leaveRequest;
+            },
           },
-          {
-            ...LEAVE_TRANSACTION_TIMING,
-            isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
-          },
-        );
-      } catch (error: unknown) {
-        const isWriteConflict =
-          error instanceof Prisma.PrismaClientKnownRequestError &&
-          error.code === 'P2034';
+        });
 
-        if (!isWriteConflict) {
-          throw error;
-        }
-
-        if (attempt === LeaveRequestService.MAX_CREATE_ATTEMPTS) {
-          throw new ConflictException(
-            'Leave request could not be created due to a concurrent update',
+        if (!requester) {
+          throw new UnauthorizedException(
+            'Authenticated user no longer exists',
           );
         }
-      }
-    }
 
-    throw new ConflictException('Could not create leave request');
+        const manager = requester.manager;
+
+        if (!manager || !manager.isActive || manager.isLocked) {
+          throw new UnprocessableEntityException(
+            'Assigned manager is not available for leave approval',
+          );
+        }
+
+        const canApprove =
+          manager.role === UserRole.MANAGER || manager.role === UserRole.ADMIN;
+
+        if (!canApprove) {
+          throw new UnprocessableEntityException(
+            'Assigned manager cannot approve leave requests',
+          );
+        }
+
+        if (manager.id === requesterId) {
+          throw new UnprocessableEntityException(
+            'You cannot be the approver of your own leave request',
+          );
+        }
+
+        await guardRelatedUser(this.prisma, tx, manager.id);
+        const plan = await this.planning.plan(tx, dto);
+        const type = dto.type ?? LeaveType.ANNUAL;
+        const period = dto.period ?? LeavePeriod.FULL_DAY;
+        const existing = await tx.leaveRequest.findFirst({
+          where: {
+            requesterId,
+            status: {
+              in: [LeaveStatus.PENDING, LeaveStatus.APPROVED],
+            },
+            startDate: {
+              lte: endDate,
+            },
+            endDate: {
+              gte: startDate,
+            },
+            OR: [
+              { type: LeaveType.LEGACY },
+              {
+                days: {
+                  some: { date: { in: plan.days.map((day) => day.date) } },
+                },
+              },
+            ],
+            ...(period !== LeavePeriod.FULL_DAY
+              ? {
+                  period: { in: [LeavePeriod.FULL_DAY, period] },
+                }
+              : {}),
+          },
+          select: {
+            id: true,
+          },
+        });
+
+        if (existing) {
+          throw new ConflictException(
+            'Leave request overlaps with an existing request',
+          );
+        }
+
+        if (type === LeaveType.ANNUAL)
+          await this.planning.assertAvailable(tx, requesterId, plan.days);
+
+        const leaveRequest = await tx.leaveRequest.create({
+          data: {
+            requesterId,
+            approverId: manager.id,
+            startDate,
+            endDate,
+            reason,
+            type,
+            period,
+            calendarSnapshot: plan.calendar,
+            days: { create: plan.days },
+          },
+          select: leaveRequestDetailSelect,
+        });
+
+        await this.auditLogsService.create(
+          {
+            actorId: requesterId,
+            entity: AuditLogEntity.LEAVE_REQUEST,
+            entityId: leaveRequest.id,
+            action: AuditLogAction.CREATE,
+            description: `Created leave request ${leaveRequest.id}.`,
+            newValues: {
+              requesterId,
+              approverId: manager.id,
+              status: LeaveStatus.PENDING,
+              startDate: dtoDate(startDate),
+              endDate: dtoDate(endDate),
+              type,
+              period,
+              workingDays:
+                plan.days.reduce((sum, day) => sum + day.halfDays, 0) / 2,
+            },
+            ipAddress: currentUser.ipAddress,
+            userAgent: currentUser.userAgent,
+          },
+          tx,
+        );
+
+        await this.outboxService.enqueue(tx, {
+          type: OUTBOX_EVENT_TYPES.LEAVE_REQUESTED,
+          payload: {
+            leaveRequestId: leaveRequest.id,
+          },
+          deduplicationKey: `leave-requested:${leaveRequest.id}`,
+        });
+
+        return leaveRequest;
+      },
+      { ...LEAVE_TRANSACTION_TIMING, attempts: 2 },
+    ).catch((error: unknown) => {
+      if (!(error instanceof TransactionConflictException)) throw error;
+      throw new ConflictException(
+        'Leave request could not be created due to a concurrent update',
+      );
+    });
   }
 
   async create(dto: CreateLeaveRequestDto, currentUser: CurrentUserPayload) {
@@ -271,7 +254,7 @@ export class LeaveRequestService {
       );
     }
 
-    return this.createInSerializableTransaction(
+    return this.createInTransaction(
       currentUser,
       startDate,
       endDate,
@@ -398,90 +381,97 @@ export class LeaveRequestService {
       throw new BadRequestException('Review note is required for rejection');
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      const existing = await tx.leaveRequest.findFirst({
-        where: {
-          id: leaveRequestId,
-          approverId: actor.userId,
-        },
-        select: {
-          id: true,
-          requesterId: true,
-          status: true,
-        },
-      });
+    return runConsistentTransaction(
+      this.prisma,
+      [`user:${actor.userId}`],
+      async (tx) => {
+        const existing = await tx.leaveRequest.findFirst({
+          where: {
+            id: leaveRequestId,
+            approverId: actor.userId,
+          },
+          select: {
+            id: true,
+            requesterId: true,
+            status: true,
+          },
+        });
 
-      if (!existing) {
-        throw new NotFoundException('Leave request not found');
-      }
+        if (!existing) {
+          throw new NotFoundException('Leave request not found');
+        }
 
-      if (existing.requesterId === actor.userId) {
-        throw new ForbiddenException(
-          'You cannot review your own leave request',
-        );
-      }
+        if (existing.requesterId === actor.userId) {
+          throw new ForbiddenException(
+            'You cannot review your own leave request',
+          );
+        }
 
-      if (existing.status !== LeaveStatus.PENDING) {
-        throw new ConflictException('Leave request has already been processed');
-      }
+        if (existing.status !== LeaveStatus.PENDING) {
+          throw new ConflictException(
+            'Leave request has already been processed',
+          );
+        }
 
-      const reviewedAt = new Date();
-      const result = await tx.leaveRequest.updateMany({
-        where: {
-          id: leaveRequestId,
-          approverId: actor.userId,
-          status: LeaveStatus.PENDING,
-        },
-        data: {
-          status: newStatus,
-          reviewNote:
-            newStatus === LeaveStatus.REJECTED ? normalizedReviewNote : null,
-          reviewedAt,
-          reviewedById: actor.userId,
-        },
-      });
-
-      if (result.count !== 1) {
-        throw new ConflictException('Leave request is no longer pending');
-      }
-
-      await this.auditLogsService.create(
-        {
-          actorId: actor.userId,
-          entity: AuditLogEntity.LEAVE_REQUEST,
-          entityId: leaveRequestId,
-          action: AuditLogAction.STATUS_CHANGED,
-          description: `${newStatus === LeaveStatus.APPROVED ? 'Approved' : 'Rejected'} leave request ${leaveRequestId}.`,
-          oldValues: {
+        const reviewedAt = new Date();
+        const result = await tx.leaveRequest.updateMany({
+          where: {
+            id: leaveRequestId,
+            approverId: actor.userId,
             status: LeaveStatus.PENDING,
           },
-          newValues: {
+          data: {
             status: newStatus,
-            reviewedAt: reviewedAt.toISOString(),
+            reviewNote:
+              newStatus === LeaveStatus.REJECTED ? normalizedReviewNote : null,
+            reviewedAt,
             reviewedById: actor.userId,
           },
-          ipAddress: actor.ipAddress,
-          userAgent: actor.userAgent,
-        },
-        tx,
-      );
+        });
 
-      await this.outboxService.enqueue(tx, {
-        type:
-          newStatus === LeaveStatus.APPROVED
-            ? OUTBOX_EVENT_TYPES.LEAVE_APPROVED
-            : OUTBOX_EVENT_TYPES.LEAVE_REJECTED,
-        payload: {
-          leaveRequestId,
-        },
-        deduplicationKey: `leave-${newStatus.toLowerCase()}:${leaveRequestId}`,
-      });
+        if (result.count !== 1) {
+          throw new ConflictException('Leave request is no longer pending');
+        }
 
-      return tx.leaveRequest.findUniqueOrThrow({
-        where: { id: leaveRequestId },
-        select: leaveRequestDetailSelect,
-      });
-    }, LEAVE_TRANSACTION_TIMING);
+        await this.auditLogsService.create(
+          {
+            actorId: actor.userId,
+            entity: AuditLogEntity.LEAVE_REQUEST,
+            entityId: leaveRequestId,
+            action: AuditLogAction.STATUS_CHANGED,
+            description: `${newStatus === LeaveStatus.APPROVED ? 'Approved' : 'Rejected'} leave request ${leaveRequestId}.`,
+            oldValues: {
+              status: LeaveStatus.PENDING,
+            },
+            newValues: {
+              status: newStatus,
+              reviewedAt: reviewedAt.toISOString(),
+              reviewedById: actor.userId,
+            },
+            ipAddress: actor.ipAddress,
+            userAgent: actor.userAgent,
+          },
+          tx,
+        );
+
+        await this.outboxService.enqueue(tx, {
+          type:
+            newStatus === LeaveStatus.APPROVED
+              ? OUTBOX_EVENT_TYPES.LEAVE_APPROVED
+              : OUTBOX_EVENT_TYPES.LEAVE_REJECTED,
+          payload: {
+            leaveRequestId,
+          },
+          deduplicationKey: `leave-${newStatus.toLowerCase()}:${leaveRequestId}`,
+        });
+
+        return tx.leaveRequest.findUniqueOrThrow({
+          where: { id: leaveRequestId },
+          select: leaveRequestDetailSelect,
+        });
+      },
+      LEAVE_TRANSACTION_TIMING,
+    );
   }
 
   async approve(leaveRequestId: number, actor: CurrentUserPayload) {
@@ -502,75 +492,80 @@ export class LeaveRequestService {
   }
 
   async cancel(leaveRequestId: number, actor: CurrentUserPayload) {
-    const leaveRequest = await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.leaveRequest.findFirst({
-        where: {
-          id: leaveRequestId,
-          requesterId: actor.userId,
-        },
-        select: {
-          id: true,
-          status: true,
-        },
-      });
+    const leaveRequest = await runConsistentTransaction(
+      this.prisma,
+      [`leave:${actor.userId}`],
+      async (tx) => {
+        const existing = await tx.leaveRequest.findFirst({
+          where: {
+            id: leaveRequestId,
+            requesterId: actor.userId,
+          },
+          select: {
+            id: true,
+            status: true,
+          },
+        });
 
-      if (!existing) {
-        throw new NotFoundException('Leave request not found');
-      }
+        if (!existing) {
+          throw new NotFoundException('Leave request not found');
+        }
 
-      if (existing.status !== LeaveStatus.PENDING) {
-        throw new ConflictException(
-          'Only a pending leave request can be cancelled',
-        );
-      }
+        if (existing.status !== LeaveStatus.PENDING) {
+          throw new ConflictException(
+            'Only a pending leave request can be cancelled',
+          );
+        }
 
-      const result = await tx.leaveRequest.updateMany({
-        where: {
-          id: leaveRequestId,
-          requesterId: actor.userId,
-          status: LeaveStatus.PENDING,
-        },
-        data: {
-          status: LeaveStatus.CANCELLED,
-        },
-      });
-
-      if (result.count !== 1) {
-        throw new ConflictException('Leave request is no longer pending');
-      }
-
-      await this.auditLogsService.create(
-        {
-          actorId: actor.userId,
-          entity: AuditLogEntity.LEAVE_REQUEST,
-          entityId: leaveRequestId,
-          action: AuditLogAction.STATUS_CHANGED,
-          description: `Cancelled leave request ${leaveRequestId}.`,
-          oldValues: {
+        const result = await tx.leaveRequest.updateMany({
+          where: {
+            id: leaveRequestId,
+            requesterId: actor.userId,
             status: LeaveStatus.PENDING,
           },
-          newValues: {
+          data: {
             status: LeaveStatus.CANCELLED,
           },
-          ipAddress: actor.ipAddress,
-          userAgent: actor.userAgent,
-        },
-        tx,
-      );
+        });
 
-      await this.outboxService.enqueue(tx, {
-        type: OUTBOX_EVENT_TYPES.LEAVE_CANCELLED,
-        payload: {
-          leaveRequestId,
-        },
-        deduplicationKey: `leave-cancelled:${leaveRequestId}`,
-      });
+        if (result.count !== 1) {
+          throw new ConflictException('Leave request is no longer pending');
+        }
 
-      return tx.leaveRequest.findUniqueOrThrow({
-        where: { id: leaveRequestId },
-        select: leaveRequestDetailSelect,
-      });
-    }, LEAVE_TRANSACTION_TIMING);
+        await this.auditLogsService.create(
+          {
+            actorId: actor.userId,
+            entity: AuditLogEntity.LEAVE_REQUEST,
+            entityId: leaveRequestId,
+            action: AuditLogAction.STATUS_CHANGED,
+            description: `Cancelled leave request ${leaveRequestId}.`,
+            oldValues: {
+              status: LeaveStatus.PENDING,
+            },
+            newValues: {
+              status: LeaveStatus.CANCELLED,
+            },
+            ipAddress: actor.ipAddress,
+            userAgent: actor.userAgent,
+          },
+          tx,
+        );
+
+        await this.outboxService.enqueue(tx, {
+          type: OUTBOX_EVENT_TYPES.LEAVE_CANCELLED,
+          payload: {
+            leaveRequestId,
+          },
+          deduplicationKey: `leave-cancelled:${leaveRequestId}`,
+        });
+
+        return tx.leaveRequest.findUniqueOrThrow({
+          where: { id: leaveRequestId },
+          select: leaveRequestDetailSelect,
+        });
+      },
+      LEAVE_TRANSACTION_TIMING,
+    );
 
     return leaveRequest;
   }

@@ -263,6 +263,23 @@ describe('AuthService', () => {
       },
     };
 
+    beforeEach(() => {
+      mockPrismaService.user.findUnique.mockResolvedValue(storedToken.user);
+    });
+
+    it('rejects a lock committed between the initial lookup and rotation', async () => {
+      mockPrismaService.refreshToken.findUnique.mockResolvedValue(storedToken);
+      mockPrismaService.user.findUnique.mockResolvedValueOnce({
+        ...storedToken.user,
+        isLocked: true,
+      });
+      await expect(service.refresh('rotation-race')).rejects.toThrow(
+        UnauthorizedException,
+      );
+      expect(mockPrismaService.refreshToken.create).not.toHaveBeenCalled();
+      expect(mockJwtService.sign).not.toHaveBeenCalled();
+    });
+
     it('should rotate a valid refresh token', async () => {
       mockPrismaService.refreshToken.findUnique.mockResolvedValue(storedToken);
       mockJwtService.sign.mockReturnValue('new-access-token');

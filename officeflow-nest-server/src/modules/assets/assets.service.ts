@@ -1,3 +1,4 @@
+import { runConsistentTransaction } from '../../common/database/consistent-transaction.util';
 import {
   BadRequestException,
   ConflictException,
@@ -70,8 +71,8 @@ export class AssetsService {
     };
   }
 
-  private async getAssetOrThrow(id: number) {
-    const asset = await this.prisma.asset.findUnique({
+  private async getAssetOrThrow(tx: Prisma.TransactionClient, id: number) {
+    const asset = await tx.asset.findUnique({
       where: { id },
     });
 
@@ -329,8 +330,6 @@ export class AssetsService {
     updateAssetDto: UpdateAssetDto,
     currentUser: CurrentUserPayload,
   ) {
-    const asset = await this.getAssetOrThrow(id);
-
     if (Object.keys(updateAssetDto).length === 0) {
       throw new BadRequestException('At least one field is required');
     }
@@ -373,67 +372,72 @@ export class AssetsService {
       }
     }
 
-    return this.prisma.$transaction(async (transaction) => {
-      const updatedAsset = await transaction.asset.update({
-        where: { id },
-        data: {
-          assetTag: updateAssetDto.assetTag,
-          name: updateAssetDto.name,
-          type: updateAssetDto.type,
-          brand: updateAssetDto.brand,
-          model: updateAssetDto.model,
-          serialNumber: updateAssetDto.serialNumber,
-          purchaseDate: updateAssetDto.purchaseDate
-            ? new Date(updateAssetDto.purchaseDate)
-            : undefined,
-          warrantyUntil: updateAssetDto.warrantyUntil
-            ? new Date(updateAssetDto.warrantyUntil)
-            : undefined,
-          notes: updateAssetDto.notes,
-        },
-      });
-
-      await this.auditLogsService.create(
-        {
-          actorId: currentUser.userId,
-          entity: AuditLogEntity.ASSET,
-          entityId: asset.id,
-          action: AuditLogAction.UPDATE,
-          description: `Updated asset ${asset.assetTag}.`,
-          oldValues: {
-            assetTag: asset.assetTag,
-            name: asset.name,
-            type: asset.type,
-            brand: asset.brand,
-            model: asset.model,
-            serialNumber: asset.serialNumber,
-            supplierName: asset.supplierName,
-            supplierContact: asset.supplierContact,
-            purchaseDate: asset.purchaseDate?.toISOString() ?? null,
-            warrantyUntil: asset.warrantyUntil?.toISOString() ?? null,
-            notes: asset.notes,
+    return runConsistentTransaction(
+      this.prisma,
+      [`asset:${id}`],
+      async (transaction) => {
+        const asset = await this.getAssetOrThrow(transaction, id);
+        const updatedAsset = await transaction.asset.update({
+          where: { id },
+          data: {
+            assetTag: updateAssetDto.assetTag,
+            name: updateAssetDto.name,
+            type: updateAssetDto.type,
+            brand: updateAssetDto.brand,
+            model: updateAssetDto.model,
+            serialNumber: updateAssetDto.serialNumber,
+            purchaseDate: updateAssetDto.purchaseDate
+              ? new Date(updateAssetDto.purchaseDate)
+              : undefined,
+            warrantyUntil: updateAssetDto.warrantyUntil
+              ? new Date(updateAssetDto.warrantyUntil)
+              : undefined,
+            notes: updateAssetDto.notes,
           },
-          newValues: {
-            assetTag: updatedAsset.assetTag,
-            name: updatedAsset.name,
-            type: updatedAsset.type,
-            brand: updatedAsset.brand,
-            model: updatedAsset.model,
-            serialNumber: updatedAsset.serialNumber,
-            supplierName: updatedAsset.supplierName,
-            supplierContact: updatedAsset.supplierContact,
-            purchaseDate: updatedAsset.purchaseDate?.toISOString() ?? null,
-            warrantyUntil: updatedAsset.warrantyUntil?.toISOString() ?? null,
-            notes: updatedAsset.notes,
-          },
-          ipAddress: currentUser.ipAddress,
-          userAgent: currentUser.userAgent,
-        },
-        transaction,
-      );
+        });
 
-      return updatedAsset;
-    });
+        await this.auditLogsService.create(
+          {
+            actorId: currentUser.userId,
+            entity: AuditLogEntity.ASSET,
+            entityId: asset.id,
+            action: AuditLogAction.UPDATE,
+            description: `Updated asset ${asset.assetTag}.`,
+            oldValues: {
+              assetTag: asset.assetTag,
+              name: asset.name,
+              type: asset.type,
+              brand: asset.brand,
+              model: asset.model,
+              serialNumber: asset.serialNumber,
+              supplierName: asset.supplierName,
+              supplierContact: asset.supplierContact,
+              purchaseDate: asset.purchaseDate?.toISOString() ?? null,
+              warrantyUntil: asset.warrantyUntil?.toISOString() ?? null,
+              notes: asset.notes,
+            },
+            newValues: {
+              assetTag: updatedAsset.assetTag,
+              name: updatedAsset.name,
+              type: updatedAsset.type,
+              brand: updatedAsset.brand,
+              model: updatedAsset.model,
+              serialNumber: updatedAsset.serialNumber,
+              supplierName: updatedAsset.supplierName,
+              supplierContact: updatedAsset.supplierContact,
+              purchaseDate: updatedAsset.purchaseDate?.toISOString() ?? null,
+              warrantyUntil: updatedAsset.warrantyUntil?.toISOString() ?? null,
+              notes: updatedAsset.notes,
+            },
+            ipAddress: currentUser.ipAddress,
+            userAgent: currentUser.userAgent,
+          },
+          transaction,
+        );
+
+        return updatedAsset;
+      },
+    );
   }
 
   assign(...args: Parameters<AssetAssignmentService['assign']>) {
@@ -449,65 +453,69 @@ export class AssetsService {
     changeAssetStatusDto: ChangeAssetStatusDto,
     currentUser: CurrentUserPayload,
   ) {
-    const asset = await this.getAssetOrThrow(id);
+    return runConsistentTransaction(
+      this.prisma,
+      [`asset:${id}`],
+      async (tx) => {
+        const asset = await this.getAssetOrThrow(tx, id);
 
-    if (asset.assignedToId || asset.status === AssetStatus.ASSIGNED) {
-      throw new BadRequestException(
-        'Return the asset before changing its status',
-      );
-    }
+        if (asset.assignedToId || asset.status === AssetStatus.ASSIGNED) {
+          throw new BadRequestException(
+            'Return the asset before changing its status',
+          );
+        }
 
-    return this.prisma.$transaction(async (tx) => {
-      const updateResult = await tx.asset.updateMany({
-        where: {
-          id,
-          status: {
-            not: AssetStatus.ASSIGNED,
-          },
-          assignedToId: null,
-        },
-        data: {
-          status: changeAssetStatusDto.status,
-        },
-      });
-
-      if (updateResult.count === 0) {
-        throw new BadRequestException(
-          'Return the asset before changing its status',
-        );
-      }
-
-      const updatedAsset = await tx.asset.findUnique({
-        where: { id },
-      });
-
-      if (!updatedAsset) {
-        throw new NotFoundException('Asset not found');
-      }
-
-      if (asset.status !== updatedAsset.status) {
-        await this.auditLogsService.create(
-          {
-            actorId: currentUser.userId,
-            entity: AuditLogEntity.ASSET,
-            entityId: asset.id,
-            action: AuditLogAction.STATUS_CHANGED,
-            description: `Changed status of asset ${asset.assetTag}.`,
-            oldValues: {
-              status: asset.status,
+        const updateResult = await tx.asset.updateMany({
+          where: {
+            id,
+            status: {
+              not: AssetStatus.ASSIGNED,
             },
-            newValues: {
-              status: updatedAsset.status,
-            },
-            ipAddress: currentUser.ipAddress,
-            userAgent: currentUser.userAgent,
+            assignedToId: null,
           },
-          tx,
-        );
-      }
+          data: {
+            status: changeAssetStatusDto.status,
+          },
+        });
 
-      return updatedAsset;
-    });
+        if (updateResult.count === 0) {
+          throw new BadRequestException(
+            'Return the asset before changing its status',
+          );
+        }
+
+        const updatedAsset = await tx.asset.findUnique({
+          where: { id },
+        });
+
+        if (!updatedAsset) {
+          throw new NotFoundException('Asset not found');
+        }
+
+        if (asset.status !== updatedAsset.status) {
+          await this.auditLogsService.create(
+            {
+              actorId: currentUser.userId,
+              entity: AuditLogEntity.ASSET,
+              entityId: asset.id,
+              action: AuditLogAction.STATUS_CHANGED,
+              description: `Changed status of asset ${asset.assetTag}.`,
+              oldValues: {
+                status: asset.status,
+              },
+              newValues: {
+                status: updatedAsset.status,
+              },
+              ipAddress: currentUser.ipAddress,
+              userAgent: currentUser.userAgent,
+            },
+            tx,
+          );
+        }
+
+        return updatedAsset;
+      },
+    );
   }
 
   getAssignmentHistory(id: number) {

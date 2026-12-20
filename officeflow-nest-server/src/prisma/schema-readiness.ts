@@ -15,6 +15,7 @@ type SchemaClient = Pick<
   | 'leaveDay'
   | 'leaveEntitlement'
   | 'ticketFeedback'
+  | 'transactionGuard'
 >;
 
 export async function assertDatabaseSchemaReady(
@@ -22,6 +23,9 @@ export async function assertDatabaseSchemaReady(
 ): Promise<void> {
   try {
     // Even an empty table must resolve these columns. No writes or migration here.
+    await database.transactionGuard.findFirst({
+      select: { scope: true, revision: true },
+    });
     await database.outboxEvent.findFirst({
       select: {
         id: true,
@@ -109,7 +113,7 @@ export async function assertDatabaseSchemaReady(
       // Retain the error code for safe startup diagnostics, without raw SQL,
       // connection details or adapter metadata from the original error.
       throw new Prisma.PrismaClientKnownRequestError(
-        `Database schema is not ready (${error.code}). Check migrations 20260906170000_add_transactional_outbox, 20261017120000_add_business_sla, 20261018120000_add_asset_care, 20261018160000_add_leave_planning_and_ticket_feedback, 20261101010000_add_email_delivery_receipts and the database target. Back up and review pending migrations before deploying them.`,
+        `Database schema is not ready (${error.code}). Check migrations 20260906170000_add_transactional_outbox, 20261017120000_add_business_sla, 20261018120000_add_asset_care, 20261018160000_add_leave_planning_and_ticket_feedback, 20261101010000_add_email_delivery_receipts, 20261220120000_add_transaction_guards and the database target. Back up and review pending migrations before deploying them.`,
         { code: error.code, clientVersion: error.clientVersion },
       );
     }
