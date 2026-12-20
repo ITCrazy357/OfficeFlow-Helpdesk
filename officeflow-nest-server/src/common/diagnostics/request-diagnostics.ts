@@ -107,6 +107,19 @@ function getDatabaseConnectionFailureDetails(error: unknown) {
     };
   }
   if (driverError.code === 45028 || driverError.originalCode === '45028') {
+    // The adapter may retain only the nested driver's message. Never log it.
+    const message = isRecord(cause) ? cause.message : cause;
+    if (
+      typeof message === 'string' &&
+      /\bno:\s*45059\b|unable to (?:get (?:local )?issuer certificate|verify the first certificate)|self[- ]signed certificate|certificate (?:has expired|is not yet valid)|hostname\/ip does not match certificate/i.test(
+        message,
+      )
+    ) {
+      return {
+        databaseFailure: 'tls_certificate_verification_failed',
+        hint: 'check_database_hostname_and_trusted_ca',
+      };
+    }
     return {
       databaseFailure: 'connection_pool_unavailable',
       hint: 'check_database_connectivity_and_driver_cause',

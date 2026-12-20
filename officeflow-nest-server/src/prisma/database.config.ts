@@ -10,6 +10,10 @@ function isAiven(url: URL): boolean {
   return url.hostname.toLowerCase().endsWith('.aivencloud.com');
 }
 
+function isTiDBCloud(url: URL): boolean {
+  return url.hostname.toLowerCase().endsWith('.tidbcloud.com');
+}
+
 function getCaPath(url: URL, configuredPath?: string): string | undefined {
   return (
     configuredPath ||
@@ -32,16 +36,25 @@ export function getDatabaseUrl(databaseUrl = process.env.DATABASE_URL): string {
     throw new Error('DATABASE_URL must be a valid connection URL');
   }
 
-  // Aiven's MySQL CLI parameter is not understood by the MariaDB driver.
-  const sslMode = url.searchParams.get('ssl-mode')?.toUpperCase();
+  // Prisma CLI and the runtime driver use different TLS options.
+  const params = url.searchParams;
+  const modes = params.getAll('ssl-mode').map((mode) => mode.toUpperCase());
   if (
     isAiven(url) ||
-    ['REQUIRED', 'VERIFY_CA', 'VERIFY_IDENTITY'].includes(sslMode ?? '')
+    isTiDBCloud(url) ||
+    modes.some((mode) =>
+      ['REQUIRED', 'VERIFY_CA', 'VERIFY_IDENTITY'].includes(mode),
+    )
   ) {
-    if (url.searchParams.get('ssl') === 'false' || sslMode === 'DISABLED') {
+    if (
+      modes.includes('DISABLED') ||
+      params.getAll('ssl').some((value) => /^(false|0|off)$/i.test(value)) ||
+      params.getAll('sslaccept').some((value) => value !== 'strict') ||
+      params.getAll('rejectUnauthorized').some((value) => value !== 'true')
+    ) {
       throw new Error('Database TLS is required; remove disabled SSL options');
     }
-    url.searchParams.set('ssl', 'true');
+    params.set('ssl', 'true');
   }
 
   // MariaDB connector options use milliseconds. Preserve explicit URL options,
@@ -63,12 +76,12 @@ export function getDatabaseAdapterConfig(
   const normalized = getDatabaseUrl(databaseUrl);
   const url = new URL(normalized);
   const caPath = getCaPath(url, configuredCaPath);
-  if (!caPath) return normalized;
+  if (!caPath && !isTiDBCloud(url)) return normalized;
   if (url.searchParams.get('ssl') === 'false') {
     throw new Error('Database TLS CA cannot be combined with ssl=false');
   }
 
-  // Preserve driver URL options when supplying the CA as a TLS object.
+  // Preserve driver URL options when passing an explicit TLS object.
   const numericPoolOptions = new Set([
     'connectTimeout',
     'acquireTimeout',
@@ -99,7 +112,8 @@ export function getDatabaseAdapterConfig(
   );
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const ssl: TlsOptions = {
-    ca: readFileSync(caPath),
+    // Omit ca for public TiDB endpoints so Node uses its trusted roots.
+    ...(caPath ? { ca: readFileSync(caPath) } : {}),
     rejectUnauthorized: true,
     servername: host,
   };
@@ -120,9 +134,8 @@ export function getMigrationDatabaseUrl(
 ): string {
   const url = new URL(getDatabaseUrl(databaseUrl));
   const caPath = getCaPath(url, configuredCaPath);
-  if (caPath) {
-    // Prisma CLI uses its own MySQL connector, rather than the runtime adapter.
-    url.searchParams.set('sslcert', resolve(caPath));
+  if (caPath) url.searchParams.set('sslcert', resolve(caPath));
+  if (caPath || isTiDBCloud(url)) {
     url.searchParams.set('sslaccept', 'strict');
   }
   return url.toString();

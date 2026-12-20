@@ -120,6 +120,35 @@ describe('Request diagnostics', () => {
     },
   );
 
+  it.each([
+    'unable to get local issuer certificate',
+    'unable to verify the first certificate',
+    '(conn:123, no: 45059, SQLState: 08000) certificate identify Error',
+    "Hostname/IP does not match certificate's altnames",
+    'certificate has expired',
+  ])(
+    'classifies certificate verification failures safely case %#',
+    (reason) => {
+      const details = getSafeErrorDetails(
+        new Prisma.PrismaClientKnownRequestError('Private SQL', {
+          code: 'P2010',
+          clientVersion: '7',
+          meta: {
+            driverAdapterError: {
+              cause: { code: 45028, cause: reason + ' private-host' },
+            },
+          },
+        }),
+      );
+      expect(details).toMatchObject({
+        databaseFailure: 'tls_certificate_verification_failed',
+        hint: 'check_database_hostname_and_trusted_ca',
+      });
+      expect(JSON.stringify(details)).not.toMatch(/private-host|Private SQL/);
+      expect(JSON.stringify(details)).not.toContain(reason);
+    },
+  );
+
   it('reports pool acquisition failure without inventing a network cause', () => {
     const details = getSafeErrorDetails(
       new Prisma.PrismaClientKnownRequestError('Private query', {

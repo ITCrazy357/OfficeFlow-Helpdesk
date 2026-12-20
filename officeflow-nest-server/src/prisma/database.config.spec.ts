@@ -10,6 +10,78 @@ const AIVEN_URL =
   'mysql://user:p%40ss%3Aword@mysql.example.aivencloud.com:16414/defaultdb?ssl-mode=REQUIRED';
 const PROJECT_CA_PATH = resolve(__dirname, '../../certs/ca.pem');
 
+describe('TiDB Cloud TLS', () => {
+  const host = 'gateway01.ap-southeast-1.prod.aws.tidbcloud.com';
+  const endpoint = new URL(AIVEN_URL);
+  endpoint.hostname = host;
+  endpoint.port = '4000';
+  endpoint.search = '';
+
+  it.each(['', 'sslaccept=strict', 'ssl=true'])(
+    'verifies the public certificate and hostname for runtime and CLI case %#',
+    (query) => {
+      const url = new URL(endpoint);
+      url.search = query;
+      url.searchParams.set('connectionLimit', '2');
+      url.searchParams.set('acquireTimeout', '30000');
+      const config = getDatabaseAdapterConfig(url.href);
+      expect(config).toMatchObject({
+        host,
+        port: 4000,
+        database: 'defaultdb',
+        connectionLimit: 2,
+        connectTimeout: 10000,
+        acquireTimeout: 30000,
+        ssl: { rejectUnauthorized: true, servername: host },
+      });
+      expect(config).not.toHaveProperty('ssl.ca');
+      expect(config).not.toHaveProperty('allowPublicKeyRetrieval');
+      const cli = new URL(getMigrationDatabaseUrl(url.href));
+      expect(cli.searchParams.get('sslaccept')).toBe('strict');
+      expect(cli.searchParams.has('sslcert')).toBe(false);
+    },
+  );
+
+  it('honors an explicitly configured CA in both connectors', () => {
+    const config = getDatabaseAdapterConfig(endpoint.href, PROJECT_CA_PATH);
+    expect(config).toMatchObject({
+      ssl: {
+        ca: readFileSync(PROJECT_CA_PATH),
+        rejectUnauthorized: true,
+        servername: host,
+      },
+    });
+    const cli = new URL(
+      getMigrationDatabaseUrl(endpoint.href, PROJECT_CA_PATH),
+    );
+    expect(cli.searchParams.get('sslcert')).toBe(PROJECT_CA_PATH);
+    expect(cli.searchParams.get('sslaccept')).toBe('strict');
+  });
+
+  it.each([
+    'ssl=false',
+    'ssl=true&ssl=false',
+    'ssl-mode=disabled',
+    'sslaccept=accept_invalid_certs',
+    'rejectUnauthorized=false',
+  ])('rejects insecure options in both connectors case %#', (query) => {
+    const url = new URL(endpoint);
+    url.search = query;
+    for (const parse of [getDatabaseAdapterConfig, getMigrationDatabaseUrl]) {
+      expect(() => parse(url.href)).toThrow('Database TLS is required');
+    }
+  });
+
+  it('matches the DNS suffix only', () => {
+    const url = new URL(endpoint);
+    url.hostname = host + '.example.org';
+    expect(typeof getDatabaseAdapterConfig(url.href)).toBe('string');
+    expect(
+      new URL(getMigrationDatabaseUrl(url.href)).searchParams.has('sslaccept'),
+    ).toBe(false);
+  });
+});
+
 describe('database connection configuration', () => {
   it('uses longer connection and pool timeouts by default', () => {
     const url = new URL(getDatabaseUrl('mysql://user:password@db:3306/app'));

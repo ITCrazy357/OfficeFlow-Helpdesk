@@ -91,6 +91,24 @@ production. Production uses only:
 npm run migrate:deploy
 ```
 
+### TiDB Cloud TLS
+
+For a public `.tidbcloud.com` endpoint, use the instance's DNS hostname and
+the database that contains the imported tables. Keep `sslaccept=strict` in
+`DATABASE_URL`. The backend enforces strict verification for Prisma CLI and
+passes a separate TLS configuration to the MariaDB runtime driver. Node verifies
+the certificate chain against its trusted roots and uses the host for SNI and
+hostname verification. No manual `ssl=true` workaround is required.
+
+When moving from Aiven, remove any old Aiven CA overrides from
+`DATABASE_SSL_CA_PATH`, `sslCa` and `sslcert`. Explicit CA settings take precedence
+over the default trust store. Only specify one if the endpoint requires a custom
+trust bundle. Never disable certificate verification.
+
+After deployment, check that the new revision starts, `/api/db-health` succeeds,
+and the application can sign in and list tickets. A successful migration check
+only verifies the CLI connection.
+
 ### Aiven MySQL TLS
 
 The runtime MariaDB adapter requires `ssl`, whereas the Aiven service URI uses
@@ -231,6 +249,9 @@ tested backup-restore procedure instead of improvising SQL on production.
   TCP connection from a developer machine does not prove connectivity from
   Render. Increasing pool size or connection timeouts does not fix a missing
   DNS record. `EAI_AGAIN` indicates a temporary DNS lookup failure instead.
+- **`databaseFailure: tls_certificate_verification_failed`** indicates a
+  certificate error while opening a pool connection. Verify the DNS name,
+  certificate validity and CA overrides for the current provider.
 - **`databaseFailure: connection_pool_unavailable`:** the MariaDB pool could not
   acquire a connection, but no recognized network cause was available. Do not
   assume pool exhaustion or a missing migration from `P2010` / `45028` alone.
